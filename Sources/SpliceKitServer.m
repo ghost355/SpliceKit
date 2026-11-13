@@ -14110,8 +14110,13 @@ static id SpliceKit_resolveMediaImportEvent(NSString *libraryName, NSString *eve
 
         for (id eventRecord in (NSArray *)events) {
             if (evtLower) {
+                // FFEventRecord exposes its title as displayName; it has no -name,
+                // so match on displayName first and fall back to name for safety.
                 NSString *ename = nil;
-                if ([eventRecord respondsToSelector:@selector(name)]) {
+                if ([eventRecord respondsToSelector:@selector(displayName)]) {
+                    ename = ((id (*)(id, SEL))objc_msgSend)(eventRecord, @selector(displayName));
+                }
+                if (!ename && [eventRecord respondsToSelector:@selector(name)]) {
                     ename = ((id (*)(id, SEL))objc_msgSend)(eventRecord, @selector(name));
                 }
                 if (!ename || ![[ename lowercaseString] containsString:evtLower]) continue;
