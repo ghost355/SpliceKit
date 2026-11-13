@@ -7,12 +7,50 @@
 #import "SpliceKit.h"
 #import <Sentry/Sentry.h>
 #import <dlfcn.h>
+#import <os/lock.h>
 
 static BOOL sRuntimeStarted = NO;
 static BOOL sRuntimeEnabled = NO;
 static BOOL sRuntimeLogsEnabled = NO;
 static NSString *sRuntimeLaunchPhase = @"constructor";
 static NSString *sRuntimeLastRPCMethod = nil;
+
+// The control server handles every connection on its own dispatch queue, and
+// SpliceKit_log reads these two strings from all of them. Writing an NSString
+// from one request while another is mid-objc_msgSend on it frees the backing
+// store underneath the reader, which is exactly the SIGSEGV we kept hitting in
+// SpliceKit_sentryBuildLogAttributes (KERN_INVALID_ADDRESS at 0x400000000000bad0
+// — a tagged pointer whose storage was already gone). All access goes through
+// the lock below; never touch the globals directly.
+static os_unfair_lock sRuntimeStateLock = OS_UNFAIR_LOCK_INIT;
+
+static NSString *SpliceKit_copyLaunchPhase(void) {
+    os_unfair_lock_lock(&sRuntimeStateLock);
+    NSString *value = sRuntimeLaunchPhase;
+    os_unfair_lock_unlock(&sRuntimeStateLock);
+    return value;
+}
+
+static NSString *SpliceKit_copyLastRPCMethod(void) {
+    os_unfair_lock_lock(&sRuntimeStateLock);
+    NSString *value = sRuntimeLastRPCMethod;
+    os_unfair_lock_unlock(&sRuntimeStateLock);
+    return value;
+}
+
+static void SpliceKit_storeLaunchPhase(NSString *phase) {
+    NSString *copy = phase.length > 0 ? [phase copy] : @"unknown";
+    os_unfair_lock_lock(&sRuntimeStateLock);
+    sRuntimeLaunchPhase = copy;
+    os_unfair_lock_unlock(&sRuntimeStateLock);
+}
+
+static void SpliceKit_storeLastRPCMethod(NSString *method) {
+    NSString *copy = method.length > 0 ? [method copy] : nil;
+    os_unfair_lock_lock(&sRuntimeStateLock);
+    sRuntimeLastRPCMethod = copy;
+    os_unfair_lock_unlock(&sRuntimeStateLock);
+}
 static NSDictionary *sRuntimeConfig = nil;
 static NSString *sRuntimeConfigSource = nil;
 static NSString * const kSpliceKitSentryDSN =
@@ -212,17 +250,18 @@ static SentryEvent *SpliceKit_runtimeBeforeSend(SentryEvent *event) {
     NSMutableDictionary<NSString *, NSString *> *tags = [event.tags mutableCopy] ?: [NSMutableDictionary dictionary];
     tags[@"component"] = @"runtime";
     tags[@"splicekit_loaded"] = @"true";
-    tags[@"startup_phase"] = sRuntimeLaunchPhase ?: @"unknown";
+    tags[@"startup_phase"] = SpliceKit_copyLaunchPhase() ?: @"unknown";
     tags[@"splicekit_in_stack"] = SpliceKit_eventTouchesSpliceKit(event) ? @"true" : @"false";
-    if (sRuntimeLastRPCMethod.length > 0) {
-        tags[@"last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    NSString *lastRPCTag = SpliceKit_copyLastRPCMethod();
+    if (lastRPCTag.length > 0) {
+        tags[@"last_rpc_method"] = SpliceKit_sentryScrubString(lastRPCTag);
     }
     event.tags = tags;
 
     NSMutableDictionary *extra = [event.extra mutableCopy] ?: [NSMutableDictionary dictionary];
-    extra[@"splicekit_launch_phase"] = sRuntimeLaunchPhase ?: @"unknown";
-    if (sRuntimeLastRPCMethod.length > 0) {
-        extra[@"splicekit_last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    extra[@"splicekit_launch_phase"] = SpliceKit_copyLaunchPhase() ?: @"unknown";
+    if (lastRPCTag.length > 0) {
+        extra[@"splicekit_last_rpc_method"] = SpliceKit_sentryScrubString(lastRPCTag);
     }
     event.extra = SpliceKit_sentryScrubObject(extra);
 
@@ -249,12 +288,13 @@ static SentryLog *SpliceKit_runtimeBeforeSendLog(SentryLog *log) {
 static void SpliceKit_configureRuntimeScope(SentryScope *scope, NSString *context, NSDictionary *data) {
     [scope setTagValue:@"runtime" forKey:@"component"];
     [scope setTagValue:@"true" forKey:@"splicekit_loaded"];
-    [scope setTagValue:sRuntimeLaunchPhase ?: @"unknown" forKey:@"startup_phase"];
+    [scope setTagValue:SpliceKit_copyLaunchPhase() ?: @"unknown" forKey:@"startup_phase"];
     if (context.length > 0) {
         [scope setTagValue:SpliceKit_sentryScrubString(context) forKey:@"splicekit_context"];
     }
-    if (sRuntimeLastRPCMethod.length > 0) {
-        [scope setTagValue:SpliceKit_sentryScrubString(sRuntimeLastRPCMethod) forKey:@"last_rpc_method"];
+    NSString *lastRPCScope = SpliceKit_copyLastRPCMethod();
+    if (lastRPCScope.length > 0) {
+        [scope setTagValue:SpliceKit_sentryScrubString(lastRPCScope) forKey:@"last_rpc_method"];
     }
     if (data.count > 0) {
         [scope setContextValue:SpliceKit_sentryScrubObject(data) forKey:@"splicekit"];
@@ -272,23 +312,24 @@ NSDictionary *SpliceKit_sentryRuntimeStatus(void) {
         @"enabled": @(sRuntimeEnabled),
         @"logsEnabled": @(sRuntimeLogsEnabled),
         @"sdkEnabled": @([SentrySDK isEnabled]),
-        @"launchPhase": sRuntimeLaunchPhase ?: @"unknown",
-        @"lastRPCMethod": sRuntimeLastRPCMethod ?: @"",
+        @"launchPhase": SpliceKit_copyLaunchPhase() ?: @"unknown",
+        @"lastRPCMethod": SpliceKit_copyLastRPCMethod() ?: @"",
         @"configSource": sRuntimeConfigSource ?: @"",
         @"config": config ?: @{},
     };
 }
 
 void SpliceKit_sentrySetLaunchPhase(NSString *phase) {
-    sRuntimeLaunchPhase = phase.length > 0 ? [phase copy] : @"unknown";
+    SpliceKit_storeLaunchPhase(phase);
     if (!sRuntimeEnabled) return;
+    NSString *stored = SpliceKit_copyLaunchPhase();
     [SentrySDK configureScope:^(SentryScope *scope) {
-        [scope setTagValue:sRuntimeLaunchPhase forKey:@"startup_phase"];
+        [scope setTagValue:stored forKey:@"startup_phase"];
     }];
 }
 
 void SpliceKit_sentrySetLastRPCMethod(NSString *method) {
-    sRuntimeLastRPCMethod = method.length > 0 ? [method copy] : nil;
+    SpliceKit_storeLastRPCMethod(method);
     if (!sRuntimeEnabled || method.length == 0) return;
     [SentrySDK configureScope:^(SentryScope *scope) {
         [scope setTagValue:SpliceKit_sentryScrubString(method) forKey:@"last_rpc_method"];
@@ -313,10 +354,11 @@ static NSDictionary<NSString *, id> *SpliceKit_sentryBuildLogAttributes(NSString
     NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
     result[@"component"] = @"runtime";
     result[@"category"] = category.length > 0 ? SpliceKit_sentryScrubString(category) : @"splicekit.log";
-    result[@"startup_phase"] = sRuntimeLaunchPhase ?: @"unknown";
+    result[@"startup_phase"] = SpliceKit_copyLaunchPhase() ?: @"unknown";
     result[@"splicekit_version"] = [NSString stringWithUTF8String:SPLICEKIT_VERSION];
-    if (sRuntimeLastRPCMethod.length > 0) {
-        result[@"last_rpc_method"] = SpliceKit_sentryScrubString(sRuntimeLastRPCMethod);
+    NSString *lastRPCAttr = SpliceKit_copyLastRPCMethod();
+    if (lastRPCAttr.length > 0) {
+        result[@"last_rpc_method"] = SpliceKit_sentryScrubString(lastRPCAttr);
     }
 
     NSDictionary *scrubbedAttributes = SpliceKit_sentryScrubObject(attributes);
@@ -484,7 +526,7 @@ void SpliceKit_sentryStartRuntime(void) {
         [scope setTagValue:@"Final Cut Pro" forKey:@"host_app"];
         [scope setTagValue:@"true" forKey:@"splicekit_loaded"];
         [scope setTagValue:[NSString stringWithUTF8String:SPLICEKIT_VERSION] forKey:@"splicekit_version"];
-        [scope setTagValue:sRuntimeLaunchPhase forKey:@"startup_phase"];
+        [scope setTagValue:SpliceKit_copyLaunchPhase() forKey:@"startup_phase"];
         NSDictionary *fcpInfo = [[NSBundle mainBundle] infoDictionary];
         NSString *fcpVersion = [NSString stringWithFormat:@"%@ (%@)",
                                 fcpInfo[@"CFBundleShortVersionString"] ?: @"?",
