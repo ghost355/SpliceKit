@@ -12,6 +12,7 @@
 //  private APIs. Results come back as JSON on the same connection.
 //
 
+#import <Carbon/Carbon.h>
 #import "SpliceKit.h"
 #import "SpliceKitSentry.h"
 #import "SpliceKitLogPanel.h"
@@ -9004,6 +9005,461 @@ BOOL SpliceKit_isViewerPinchZoomEnabled(void) {
 }
 
 #pragma mark - Viewer Zoom RPC Handlers
+
+
+// input.key — post a synthetic key event to the host application.
+//
+// Params:
+//   keyCode    : int    — macOS virtual key code (35 = P, 36 = Return, 53 = Esc)
+//   characters : str    — the character(s) the key produces ("p" for P)
+//   modifiers  : str    — comma/space separated: "control", "cmd", "shift", "option"
+//   keyUp      : bool   — also post the matching keyUp (default false)
+//
+// Why: some FCP commands (Ctrl-P "go to timecode") are not menu items and not
+// exposed as actions that can be sent safely — sending them via
+// -[NSApplication sendAction:to:from:] aborts the app. Posting a real key event
+// through -[NSApplication sendEvent:] takes the exact path a physical keypress
+// does, so FCP handles it natively.
+
+// FCP resolves key equivalents through the *active input source*: with a Cyrillic
+// layout installed, Ctrl-P arrives as Ctrl-З and FCP just beeps. Switch to an
+// ASCII-capable layout for the duration of a synthetic key event and restore the
+// previous source afterwards.
+static TISInputSourceRef SpliceKit_copyASCIISource(void) {
+    NSDictionary *filter = @{
+        (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+        (__bridge NSString *)kTISPropertyInputSourceIsASCIICapable: @YES,
+        (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
+    };
+    CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true);
+    if (!list) return NULL;
+
+    TISInputSourceRef chosen = NULL;
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; i++) {
+        TISInputSourceRef src = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+        if (!src) continue;
+        CFStringRef ident = (CFStringRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
+        BOOL preferred = NO;
+        if (ident) {
+            preferred = CFStringFind(ident, CFSTR("ABC"), 0).location != kCFNotFound ||
+                        CFStringFind(ident, CFSTR(".US"), 0).location != kCFNotFound;
+        }
+        if (chosen && !preferred) continue;
+        if (chosen) CFRelease(chosen);
+        chosen = (TISInputSourceRef)CFRetain(src);
+        if (preferred) break;
+    }
+    CFRelease(list);
+    return chosen;
+}
+
+static NSDictionary *SpliceKit_handleInputKey(NSDictionary *params) {
+    NSNumber *keyCodeNum = [params[@"keyCode"] isKindOfClass:[NSNumber class]] ? params[@"keyCode"] : nil;
+    if (!keyCodeNum) {
+        return @{@"error": @"keyCode (int) is required"};
+    }
+    NSString *characters = [params[@"characters"] isKindOfClass:[NSString class]] ? (NSString *)params[@"characters"] : @"";
+    NSString *modifiers = [params[@"modifiers"] isKindOfClass:[NSString class]] ? [(NSString *)params[@"modifiers"] lowercaseString] : @"";
+    BOOL postKeyUp = [params[@"keyUp"] boolValue];
+
+    NSEventModifierFlags flags = 0;
+    if ([modifiers containsString:@"control"] || [modifiers containsString:@"ctrl"]) flags |= NSEventModifierFlagControl;
+    if ([modifiers containsString:@"cmd"] || [modifiers containsString:@"command"]) flags |= NSEventModifierFlagCommand;
+    if ([modifiers containsString:@"shift"]) flags |= NSEventModifierFlagShift;
+    if ([modifiers containsString:@"option"] || [modifiers containsString:@"alt"]) flags |= NSEventModifierFlagOption;
+
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            NSWindow *targetWindow = [NSApp keyWindow] ?: [NSApp mainWindow];
+            if (!targetWindow) {
+                // FCP is often backgrounded while the bridge is being driven, so
+                // neither key nor main window is set. Fall back to the largest
+                // visible window that actually hosts content.
+                for (NSWindow *candidate in [NSApp windows]) {
+                    if (!candidate.isVisible || !candidate.contentView) continue;
+                    if (!targetWindow || candidate.frame.size.width * candidate.frame.size.height >
+                                         targetWindow.frame.size.width * targetWindow.frame.size.height) {
+                        targetWindow = candidate;
+                    }
+                }
+            }
+            if (!targetWindow) {
+                result = @{@"error": @"No visible window to send the event to"};
+                return;
+            }
+            // Deliver the key straight to this process instead of going through
+            // -[NSApplication sendEvent:], which needs the app to be frontmost (macOS
+            // refuses background activation) and made the UI jump between windows.
+            // CGEventPostToPid keeps focus untouched and works while FCP is behind
+            // another app.
+            NSPasteboard *saved = nil;
+            CGEventFlags flags = 0;
+            NSString *mods = [params[@"modifiers"] isKindOfClass:[NSString class]] ? [(NSString *)params[@"modifiers"] lowercaseString] : @"";
+            if ([mods containsString:@"control"]) flags |= kCGEventFlagMaskControl;
+            if ([mods containsString:@"command"]) flags |= kCGEventFlagMaskCommand;
+            if ([mods containsString:@"option"] || [mods containsString:@"alt"]) flags |= kCGEventFlagMaskAlternate;
+            if ([mods containsString:@"shift"]) flags |= kCGEventFlagMaskShift;
+
+            // Switch to an ASCII layout so FCP's key-equivalent lookup sees Latin
+            // characters even when the user's current layout is Cyrillic.
+            TISInputSourceRef previousSource = NULL;
+            TISInputSourceRef targetSource = NULL;
+            BOOL switchLayout = params[@"layout"] ? [params[@"layout"] boolValue] : YES;
+            __block NSString *layoutDebug = @"layout switching disabled";
+            if (switchLayout) {
+                previousSource = TISCopyCurrentKeyboardInputSource();
+                targetSource = SpliceKit_copyASCIISource();
+                if (targetSource) {
+                    CFBooleanRef enabled = (CFBooleanRef)TISGetInputSourceProperty(targetSource, kTISPropertyInputSourceIsEnabled);
+                    if (enabled && !CFBooleanGetValue(enabled)) TISEnableInputSource(targetSource);
+                    OSStatus selStatus = TISSelectInputSource(targetSource);
+                    layoutDebug = [NSString stringWithFormat:@"selected=%@ status=%d",
+                                   (__bridge NSString *)TISGetInputSourceProperty(targetSource, kTISPropertyInputSourceID),
+                                   (int)selStatus];
+                } else {
+                    layoutDebug = @"no ASCII-capable input source found";
+                }
+            }
+
+            UniChar buffer[8];
+            NSUInteger charCount = 0;
+            if ([characters isKindOfClass:[NSString class]] && [(NSString *)characters length]) {
+                charCount = MIN([(NSString *)characters length], 8);
+                [(NSString *)characters getCharacters:buffer range:NSMakeRange(0, charCount)];
+            }
+
+            CGEventRef keyDown = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keyCodeNum, true);
+            CGEventRef keyUp = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keyCodeNum, false);
+            if (charCount) {
+                CGEventKeyboardSetUnicodeString(keyDown, charCount, buffer);
+                CGEventKeyboardSetUnicodeString(keyUp, charCount, buffer);
+            }
+            if (flags) {
+                CGEventSetFlags(keyDown, flags);
+                CGEventSetFlags(keyUp, flags);
+            }
+            CGEventPostToPid(getpid(), keyDown);
+            usleep(20000);
+            CGEventPostToPid(getpid(), keyUp);
+            CFRelease(keyDown);
+            CFRelease(keyUp);
+
+            if (targetSource) {
+                if (previousSource) TISSelectInputSource(previousSource);
+                CFRelease(targetSource);
+            }
+            if (previousSource) CFRelease(previousSource);
+
+            BOOL handledByWindow = NO;
+            (void)handledByWindow;
+
+            result = @{@"status": @"ok",
+                       @"keyCode": keyCodeNum,
+                       @"characters": characters ?: @"",
+                       @"modifiers": modifiers ?: @"",
+                       @"window": targetWindow.title ?: @"",
+                       @"layout": layoutDebug ?: @"",
+                       @"handledByWindow": @(handledByWindow),
+                       @"appActive": @([NSApp isActive]),
+                       @"windowKey": @([targetWindow isKeyWindow])};
+        } @catch (NSException *exception) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", exception.name, exception.reason]};
+        }
+    });
+    return result;
+}
+
+
+// viewer.gotoTimecode — move the source (event) viewer to a timecode.
+//
+// Ctrl-P in FCP is a numeric-entry overlay owned by the browser module
+// (PEMediaEventOrganizerContainerModule). A trace of a real Ctrl-P showed the
+// exact call order: setNumericEntryType: → setNumericEntryValue: →
+// numericEntryWillBegin → setNumericEntryValue: (per keystroke) →
+// numericEntryDidEnd. This handler replays that sequence with a properly built
+// LKTimecode, so no synthetic keyboard input is required.
+//
+// Params:
+//   seconds : double — target position in the clip (default 0)
+//   type    : int    — numeric-entry type passed to setNumericEntryType: (default 0)
+//   kind    : str    — "timecode" (LKTimecode), "string", or "number"
+//   frameDuration : "num/den" optional override, default from the open sequence
+
+#pragma mark - Viewer: enumerate and capture individual player views
+
+// Collect every FFPlayerView in the app's windows, in stable order.
+static NSArray<NSDictionary *> *SpliceKit_collectPlayerViews(void) {
+    NSMutableArray *found = [NSMutableArray array];
+    Class pvClass = objc_getClass("FFPlayerView");
+    if (!pvClass) return found;
+
+    for (NSWindow *window in [NSApp windows]) {
+        if (!window.isVisible || !window.contentView) continue;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:window.contentView];
+        while (stack.count) {
+            NSView *view = [stack lastObject];
+            [stack removeLastObject];
+            if ([view isKindOfClass:pvClass]) {
+                NSRect inWindow = [view convertRect:view.bounds toView:nil];
+                NSRect onScreen = [window convertRectToScreen:inWindow];
+                [found addObject:@{
+                    @"index": @(found.count),
+                    @"windowNumber": @(window.windowNumber),
+                    @"className": NSStringFromClass([view class]) ?: @"",
+                    @"frameInWindow": NSStringFromRect(inWindow),
+                    @"frameOnScreen": NSStringFromRect(onScreen),
+                    @"width": @(view.bounds.size.width),
+                    @"height": @(view.bounds.size.height),
+                    @"windowTitle": window.title ?: @""
+                }];
+            }
+            [stack addObjectsFromArray:view.subviews];
+        }
+    }
+    return found;
+}
+
+// viewer.listViews — which FFPlayerView instances exist and where they sit.
+static NSDictionary *SpliceKit_handleViewerListViews(NSDictionary *params) {
+    (void)params;
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        NSArray *views = SpliceKit_collectPlayerViews();
+        result = @{@"count": @(views.count), @"views": views};
+    });
+    return result;
+}
+
+// viewer.captureView — capture one FFPlayerView by index from viewer.listViews.
+static NSDictionary *SpliceKit_handleViewerCaptureView(NSDictionary *params) {
+    NSString *outputPath = params[@"path"] ?: @"/tmp/splicekit_view.png";
+    NSInteger wanted = params[@"index"] ? [params[@"index"] integerValue] : 0;
+
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            NSArray *views = SpliceKit_collectPlayerViews();
+            if (wanted < 0 || (NSUInteger)wanted >= views.count) {
+                result = @{@"error": [NSString stringWithFormat:@"No player view at index %ld (have %lu)",
+                                      (long)wanted, (unsigned long)views.count]};
+                return;
+            }
+            NSDictionary *info = views[wanted];
+            NSWindow *window = nil;
+            for (NSWindow *w in [NSApp windows]) {
+                if (w.windowNumber == [info[@"windowNumber"] integerValue]) { window = w; break; }
+            }
+            if (!window) { result = @{@"error": @"Window disappeared"}; return; }
+
+            CGImageRef full = CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow,
+                                                      (CGWindowID)window.windowNumber,
+                                                      kCGWindowImageBoundsIgnoreFraming);
+            if (!full) { result = @{@"error": @"CGWindowListCreateImage failed"}; return; }
+
+            size_t imgW = CGImageGetWidth(full), imgH = CGImageGetHeight(full);
+            NSRect onScreen = NSRectFromString(info[@"frameOnScreen"]);
+            NSRect windowFrame = window.frame;
+            double scaleX = imgW / windowFrame.size.width;
+            double scaleY = imgH / windowFrame.size.height;
+
+            double relX = (onScreen.origin.x - windowFrame.origin.x) * scaleX;
+            double relYFromBottom = (onScreen.origin.y - windowFrame.origin.y) * scaleY;
+            double w = onScreen.size.width * scaleX;
+            double h = onScreen.size.height * scaleY;
+            double relY = (double)imgH - relYFromBottom - h;
+
+            CGRect crop = CGRectMake(relX, relY, w, h);
+            crop = CGRectIntegral(crop);
+            crop = CGRectIntersection(crop, CGRectMake(0, 0, imgW, imgH));
+            if (CGRectIsEmpty(crop)) {
+                CGImageRelease(full);
+                result = @{@"error": @"Computed crop is empty", @"crop": NSStringFromRect(NSRectFromCGRect(crop))};
+                return;
+            }
+            CGImageRef part = CGImageCreateWithImageInRect(full, crop);
+            CGImageRelease(full);
+            if (!part) { result = @{@"error": @"Crop failed"}; return; }
+
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:part];
+            CGImageRelease(part);
+            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            BOOL ok = [png writeToFile:outputPath atomically:YES];
+            result = @{@"status": ok ? @"ok" : @"write_failed",
+                       @"path": outputPath,
+                       @"width": @(rep.pixelsWide), @"height": @(rep.pixelsHigh),
+                       @"bytes": @(png.length),
+                       @"view": info};
+        } @catch (NSException *exception) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", exception.name, exception.reason]};
+        }
+    });
+    return result;
+}
+
+// viewer.showMedia — load a clip into the event (source) viewer via PEViewedClipSet.
+static NSDictionary *SpliceKit_handleViewerShowMedia(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    if (!handle) return @{@"error": @"handle is required"};
+
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id clip = sHandleMap[handle];
+            if (!clip) { result = @{@"error": @"Unknown handle"}; return; }
+
+            id app = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSApplication"), @selector(sharedApplication));
+            id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
+            SEL containerSel = NSSelectorFromString(@"mediaEventOrganizerContainer");
+            if (!delegate || ![delegate respondsToSelector:containerSel]) {
+                result = @{@"error": @"organizer container unavailable"}; return;
+            }
+            id oc = ((id (*)(id, SEL))objc_msgSend)(delegate, containerSel);
+            id organizer = ((id (*)(id, SEL))objc_msgSend)(oc, NSSelectorFromString(@"activeOrganizerModule"));
+            SEL ctxSel = NSSelectorFromString(@"context");
+            id ctx = (organizer && [organizer respondsToSelector:ctxSel]) ? ((id (*)(id, SEL))objc_msgSend)(organizer, ctxSel) : nil;
+
+            Class setClass = objc_getClass("PEViewedClipSet");
+            if (!setClass) { result = @{@"error": @"PEViewedClipSet missing"}; return; }
+
+            NSArray *clips = @[clip];
+            NSArray *contexts = ctx ? @[ctx] : @[];
+            NSArray *counts = @[@0];
+            SEL initSel = NSSelectorFromString(@"initWithClips:contexts:effectCounts:layoutStyle:owner:");
+            id set = [setClass alloc];
+            if ([set respondsToSelector:initSel]) {
+                set = ((id (*)(id, SEL, id, id, id, int, id))objc_msgSend)(set, initSel, clips, contexts, counts, 0, nil);
+            } else {
+                result = @{@"error": @"PEViewedClipSet initializer missing"}; return;
+            }
+            SEL preferSel = NSSelectorFromString(@"setPreferAudio:");
+            if ([set respondsToSelector:preferSel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(set, preferSel, NO);
+
+            SEL viewerSel = NSSelectorFromString(@"eventViewer");
+            id viewer = [delegate respondsToSelector:viewerSel] ? ((id (*)(id, SEL))objc_msgSend)(delegate, viewerSel) : nil;
+            if (!viewer) { result = @{@"error": @"eventViewer unavailable"}; return; }
+
+            SEL applySel = NSSelectorFromString(@"_setViewedClips:updatePlayers:");
+            if (![viewer respondsToSelector:applySel]) {
+                result = @{@"error": @"_setViewedClips:updatePlayers: unavailable"}; return;
+            }
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(viewer, applySel, set, YES);
+
+            result = @{@"status": @"ok", @"clip": [clip description] ?: @"", @"context": ctx ? [ctx description] : @"nil"};
+        } @catch (NSException *exception) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", exception.name, exception.reason]};
+        }
+    });
+    return result;
+}
+
+static NSDictionary *SpliceKit_handleViewerGotoTimecode(NSDictionary *params) {
+    double seconds = params[@"seconds"] ? [params[@"seconds"] doubleValue] : 0.0;
+    int entryType = params[@"type"] ? [params[@"type"] intValue] : 0;
+    NSString *kind = [params[@"kind"] isKindOfClass:[NSString class]] ? (NSString *)params[@"kind"] : @"timecode";
+
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id app = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSApplication"), @selector(sharedApplication));
+            id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
+            SEL containerSel = NSSelectorFromString(@"mediaEventOrganizerContainer");
+            if (!delegate || ![delegate respondsToSelector:containerSel]) {
+                result = @{@"error": @"mediaEventOrganizerContainer unavailable"};
+                return;
+            }
+            id container = ((id (*)(id, SEL))objc_msgSend)(delegate, containerSel);
+            if (!container) {
+                result = @{@"error": @"No organizer container (open a library first)"};
+                return;
+            }
+            for (NSString *sel in @[@"setNumericEntryType:", @"setNumericEntryValue:",
+                                    @"numericEntryWillBegin", @"numericEntryDidEnd"]) {
+                if (![container respondsToSelector:NSSelectorFromString(sel)]) {
+                    result = @{@"error": [NSString stringWithFormat:@"container does not respond to %@", sel]};
+                    return;
+                }
+            }
+
+            // Frame duration: take it from the open sequence when possible.
+            int32_t fdValue = 1, fdScale = 25;
+            @try {
+                id editor = [delegate valueForKey:@"activeEditorContainer"];
+                id timeline = [editor valueForKey:@"timelineModule"];
+                id sequence = [timeline valueForKey:@"sequence"];
+                if (sequence) {
+                    CMTime fd = ((CMTime (*)(id, SEL))objc_msgSend)(sequence, NSSelectorFromString(@"frameDuration"));
+                    if (fd.timescale > 0 && CMTIME_IS_VALID(fd)) { fdValue = fd.value; fdScale = fd.timescale; }
+                }
+            } @catch (NSException *ignored) {}
+
+            id value = nil;
+            if ([kind isEqualToString:@"string"]) {
+                value = params[@"text"] ?: [NSString stringWithFormat:@"%.2f", seconds];
+            } else if ([kind isEqualToString:@"number"]) {
+                value = @((long long)llround(seconds * (double)fdScale / (double)fdValue));
+            } else {
+                // FCP's numeric entry works with LKExtendedTimecode (a trace of a
+                // real Ctrl-P showed values of exactly that class, with the audio
+                // frame rate set). LKTimecode does not survive the commit path.
+                Class tcClass = objc_getClass("LKExtendedTimecode") ?: objc_getClass("LKTimecode");
+                if (!tcClass) {
+                    result = @{@"error": @"LKTimecode classes not found"};
+                    return;
+                }
+                id tc = [tcClass alloc];
+                CMTime time = CMTimeMakeWithSeconds(seconds, 48000);
+                CMTime fd = CMTimeMake(fdValue, fdScale);
+                SEL initSel = NSSelectorFromString(@"initWithTime:frameDuration:dropFrame:audioFrameRate:");
+                SEL fallbackSel = NSSelectorFromString(@"initWithTime:frameDuration:dropFrame:");
+                if ([tc respondsToSelector:initSel]) {
+                    value = ((id (*)(id, SEL, CMTime, CMTime, BOOL, uint64_t))objc_msgSend)(tc, initSel, time, fd, NO, (uint64_t)48000);
+                } else if ([tc respondsToSelector:fallbackSel]) {
+                    value = ((id (*)(id, SEL, CMTime, CMTime, BOOL))objc_msgSend)(tc, fallbackSel, time, fd, NO);
+                } else {
+                    result = @{@"error": @"no usable LKTimecode initializer"};
+                    return;
+                }
+            }
+
+            // The numeric-entry commit re-reads the visible text field, so the
+            // formatted timecode has to be present there as well; setting only
+            // the model value commits as 00:00:00:00.
+            @try {
+                id viewer = nil;
+                SEL viewerSel = NSSelectorFromString(@"eventViewer");
+                if ([delegate respondsToSelector:viewerSel]) {
+                    viewer = ((id (*)(id, SEL))objc_msgSend)(delegate, viewerSel);
+                }
+                id controller = [viewer valueForKey:@"_timecodeDisplayViewController"];
+                id textField = [controller valueForKey:@"timecodeTextField"];
+                if ([textField respondsToSelector:NSSelectorFromString(@"setStringValue:")]) {
+                    int fps = fdScale / (fdValue ?: 1);
+                    long long totalFrames = llround(seconds * (double)fps);
+                    long long ff = totalFrames % fps;
+                    long long totalSec = totalFrames / fps;
+                    NSString *tcString = [NSString stringWithFormat:@"%02lld:%02lld:%02lld:%02lld",
+                                          totalSec / 3600, (totalSec / 60) % 60, totalSec % 60, ff];
+                    ((void (*)(id, SEL, id))objc_msgSend)(textField, NSSelectorFromString(@"setStringValue:"), tcString);
+                }
+            } @catch (NSException *ignored) {}
+
+            ((void (*)(id, SEL, int))objc_msgSend)(container, NSSelectorFromString(@"setNumericEntryType:"), entryType);
+            ((void (*)(id, SEL, id))objc_msgSend)(container, NSSelectorFromString(@"setNumericEntryValue:"), value);
+            ((void (*)(id, SEL))objc_msgSend)(container, NSSelectorFromString(@"numericEntryWillBegin"));
+            ((void (*)(id, SEL, id))objc_msgSend)(container, NSSelectorFromString(@"setNumericEntryValue:"), value);
+            ((void (*)(id, SEL))objc_msgSend)(container, NSSelectorFromString(@"numericEntryDidEnd"));
+
+            result = @{@"status": @"ok", @"seconds": @(seconds), @"type": @(entryType), @"kind": kind,
+                       @"frameDuration": [NSString stringWithFormat:@"%d/%d", fdValue, fdScale],
+                       @"value": [value description] ?: @""};
+        } @catch (NSException *exception) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", exception.name, exception.reason]};
+        }
+    });
+    return result;
+}
 
 static NSDictionary *SpliceKit_handleViewerGetZoom(NSDictionary *params) {
     __block NSDictionary *result = nil;
@@ -26101,6 +26557,87 @@ static void SpliceKit_addTraceEntry(NSDictionary *entry) {
 // {"method":"debug.traceMethod","params":{"action":"list"}}
 // {"method":"debug.traceMethod","params":{"action":"getLog","limit":50}}
 // {"method":"debug.traceMethod","params":{"action":"clearLog"}}
+
+#pragma mark - Debug: single-argument tracer (exact signature)
+//
+// The vararg trampoline used by debug.traceMethod cannot forward arguments, so
+// it cannot reveal *values*. This tracer swizzles a one-object-argument method
+// with an exact-signature C function: the argument reaches the original
+// implementation untouched and its class/description are logged.
+static IMP sOneArgOriginalIMP = NULL;
+static Class sOneArgClass = Nil;
+static SEL sOneArgSelector = NULL;
+
+static void SpliceKit_oneArgTrace(id self, SEL _cmd, id arg) {
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"class"] = NSStringFromClass(sOneArgClass) ?: @"?";
+    entry[@"selector"] = NSStringFromSelector(_cmd) ?: @"?";
+    entry[@"timestamp"] = @([[NSDate date] timeIntervalSince1970]);
+    entry[@"argClass"] = arg ? NSStringFromClass([arg class]) : @"nil";
+    NSString *desc = arg ? [arg description] : @"nil";
+    if (desc.length > 400) desc = [desc substringToIndex:400];
+    entry[@"arg"] = desc ?: @"nil";
+    if (arg && [arg isKindOfClass:[NSNumber class]]) {
+        entry[@"argNumber"] = arg;
+    }
+    SpliceKit_addTraceEntry(entry);
+    if (sOneArgOriginalIMP) {
+        ((void (*)(id, SEL, id))sOneArgOriginalIMP)(self, _cmd, arg);
+    }
+}
+
+static NSDictionary *SpliceKit_handleDebugTraceOneArg(NSDictionary *params) {
+    SpliceKit_ensureTraceStorage();
+    NSString *act = params[@"action"] ?: @"add";
+
+    if ([act isEqualToString:@"getLog"]) {
+        NSUInteger limit = params[@"limit"] ? [params[@"limit"] unsignedIntegerValue] : 50;
+        __block NSArray *entries;
+        dispatch_sync(sTraceQueue, ^{
+            NSUInteger n = MIN(limit, sTraceLog.count);
+            entries = [sTraceLog subarrayWithRange:NSMakeRange(0, n)];
+        });
+        return @{@"log": entries, @"count": @(entries.count), @"total": @(sTraceLog.count)};
+    }
+    if ([act isEqualToString:@"clearLog"]) {
+        dispatch_sync(sTraceQueue, ^{ [sTraceLog removeAllObjects]; });
+        return @{@"status": @"ok"};
+    }
+    if ([act isEqualToString:@"remove"]) {
+        if (sOneArgClass && sOneArgOriginalIMP) {
+            Method m = class_getInstanceMethod(sOneArgClass, sOneArgSelector);
+            if (m) method_setImplementation(m, sOneArgOriginalIMP);
+        }
+        sOneArgOriginalIMP = NULL; sOneArgClass = Nil; sOneArgSelector = NULL;
+        return @{@"status": @"ok", @"removed": @"yes"};
+    }
+
+    NSString *className = params[@"className"];
+    NSString *selectorName = params[@"selector"];
+    Class cls = className ? NSClassFromString(className) : Nil;
+    if (!cls) return @{@"error": [NSString stringWithFormat:@"Class not found: %@", className]};
+    SEL sel = NSSelectorFromString(selectorName ?: @"");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return @{@"error": [NSString stringWithFormat:@"Method not found: -[%@ %@]", className, selectorName]};
+
+    const char *enc = method_getTypeEncoding(m);
+    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:enc];
+    if ([sig numberOfArguments] != 3) {
+        return @{@"error": [NSString stringWithFormat:@"Expected exactly one argument, %@ has %lu",
+                           selectorName, (unsigned long)[sig numberOfArguments] - 2]};
+    }
+
+    if (sOneArgClass && sOneArgOriginalIMP) {
+        Method old = class_getInstanceMethod(sOneArgClass, sOneArgSelector);
+        if (old) method_setImplementation(old, sOneArgOriginalIMP);
+    }
+    sOneArgOriginalIMP = method_setImplementation(m, (IMP)SpliceKit_oneArgTrace);
+    sOneArgClass = cls;
+    sOneArgSelector = sel;
+    return @{@"status": @"ok", @"traced": [NSString stringWithFormat:@"-[%@ %@]", className, selectorName],
+             @"typeEncoding": [NSString stringWithUTF8String:enc ?: ""]};
+}
+
 static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
     SpliceKit_ensureTraceStorage();
 
@@ -28076,6 +28613,21 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         result = SpliceKit_handleDialogDismiss(params);
     }
     // viewer.* namespace
+    else if ([method isEqualToString:@"viewer.listViews"]) {
+        result = SpliceKit_handleViewerListViews(params);
+    } else if ([method isEqualToString:@"viewer.captureView"]) {
+        result = SpliceKit_handleViewerCaptureView(params);
+    } else if ([method isEqualToString:@"viewer.showMedia"]) {
+        result = SpliceKit_handleViewerShowMedia(params);
+    }
+    // viewer.gotoTimecode
+    else if ([method isEqualToString:@"viewer.gotoTimecode"]) {
+        result = SpliceKit_handleViewerGotoTimecode(params);
+    }
+    // input.* namespace
+    else if ([method isEqualToString:@"input.key"]) {
+        result = SpliceKit_handleInputKey(params);
+    }
     else if ([method isEqualToString:@"viewer.getZoom"]) {
         result = SpliceKit_handleViewerGetZoom(params);
     } else if ([method isEqualToString:@"viewer.setZoom"]) {
@@ -28168,6 +28720,9 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         result = SpliceKit_handleGetNotificationNames(params);
     }
     // debug tools: tracing, watching, crash handling, threads, eval, plugins, notifications
+    else if ([method isEqualToString:@"debug.traceOneArg"]) {
+        result = SpliceKit_handleDebugTraceOneArg(params);
+    }
     else if ([method isEqualToString:@"debug.traceMethod"]) {
         result = SpliceKit_handleDebugTraceMethod(params);
     } else if ([method isEqualToString:@"debug.watch"]) {

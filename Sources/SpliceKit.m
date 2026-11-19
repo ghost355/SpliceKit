@@ -3982,6 +3982,145 @@ static BOOL SpliceKit_findReceiptFile(void) {
 // After ad-hoc re-signing for dylib injection, the entitlements required for that
 // online check are lost, causing a "Cannot Connect" error on startup. We route
 // around it by making isSPVEnabled return NO.
+// FCP 13 initialises CloudContent at launch and asks CloudKit for its remote
+// catalog. A re-signed copy has no iCloud entitlement, so CloudKit traps
+// (EXC_BREAKPOINT) instead of returning an error. CloudKit reads the entitlement
+// blob through SecTaskCopyValueForEntitlement, so we interpose that call and
+// answer with the values the original App Store signature carried. Without the
+// interpose the process dies before the first frame is drawn.
+
+static CFTypeRef (*SpliceKit_origSecTaskCopyValueForEntitlement)(SecTaskRef, CFStringRef, CFErrorRef *) = NULL;
+
+static _Thread_local int sEntitlementDepth = 0;
+
+static CFTypeRef SpliceKit_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
+    if (sEntitlementDepth > 0) {
+        return NULL;   // re-entered through our own tail call — never recurse
+    }
+    sEntitlementDepth++;
+    CFTypeRef result = NULL;
+    NSString *key = (__bridge NSString *)entitlement;
+    if ([key isEqualToString:@"com.apple.developer.icloud-container-identifiers"]) {
+        result = CFBridgingRetain(@[ @"com.apple.videoapps.cloudcontent.finalcutapp.private",
+                                     @"com.apple.videoapps.cloudcontent.finalcutapp",
+                                     @"com.apple.creator-studio.encrypted-app-data" ]);
+    } else if ([key isEqualToString:@"com.apple.developer.icloud-services"]) {
+        result = CFBridgingRetain(@[ @"CloudKit" ]);
+    } else if ([key isEqualToString:@"com.apple.developer.icloud-container-environment"]) {
+        result = CFBridgingRetain(@"Production");
+    } else if ([key isEqualToString:@"com.apple.private.cloudkit.serviceNameForContainerMap"]) {
+        result = CFBridgingRetain(@{ @"com.apple.creator-studio.encrypted-app-data": @"com.apple.creator-studio.app-usage" });
+    } else if ([key isEqualToString:@"com.apple.private.cloudkit.spi"]) {
+        result = CFBridgingRetain(@YES);
+    } else if ([key isEqualToString:@"com.apple.private.accounts.allaccounts"]) {
+        result = CFBridgingRetain(@YES);
+    } else if ([key isEqualToString:@"com.apple.developer.aps-environment"]) {
+        result = CFBridgingRetain(@"production");
+    } else if ([key isEqualToString:@"com.apple.application-identifier"]) {
+        result = CFBridgingRetain(@"PTN9T2S29T.com.apple.FinalCutApp");
+    } else if (SpliceKit_origSecTaskCopyValueForEntitlement) {
+        result = SpliceKit_origSecTaskCopyValueForEntitlement(task, entitlement, error);
+    }
+    sEntitlementDepth--;
+    return result;
+}
+
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} SpliceKit_entitlementInterpose __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(uintptr_t)&SpliceKit_SecTaskCopyValueForEntitlement,
+    (const void *)(uintptr_t)&SecTaskCopyValueForEntitlement,
+};
+
+// CloudKit answers a missing iCloud entitlement with __builtin_trap (brk #1)
+// in CKContainer.m:748 instead of returning an error, which kills FCP 13 before
+// it draws a window. The image is read-only, so flip the single instruction to
+// a NOP after making its page writable. Guarded by an exact byte check so a
+// future CloudKit build is left untouched rather than corrupted.
+static void SpliceKit_neutralizeCloudKitEntitlementTrap(void) {
+    static const uint32_t kBrk1 = 0xD4200020u;   // brk #0x1
+    static const uint32_t kNop  = 0xD503201Fu;   // nop
+    static const uintptr_t kOffset = 0x166f2c;   // CKContainer.m:748 assert, macOS 26B131
+
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "CloudKit.framework")) continue;
+
+        uint8_t *base = (uint8_t *)_dyld_get_image_header(i);
+        uint8_t *target = base + kOffset;
+        uint32_t current = *(uint32_t *)target;
+        if (current != kBrk1) {
+            SpliceKit_log(@"CloudKit trap patch: unexpected opcode 0x%08x at %p — skipped", current, (void *)target);
+            return;
+        }
+        uintptr_t page = (uintptr_t)target & ~(uintptr_t)0x3FFF;
+        // CloudKit lives in the dyld shared cache, whose text pages reject
+        // mprotect. VM_PROT_COPY asks the kernel for a private COW copy of the
+        // page, which is the supported way to patch a cache image in place.
+        kern_return_t kr = vm_protect(mach_task_self(),
+                                      (vm_address_t)page, 0x4000, false,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            SpliceKit_log(@"CloudKit trap patch: vm_protect failed (0x%x), falling back to mprotect", kr);
+            if (mprotect((void *)page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                SpliceKit_log(@"CloudKit trap patch: mprotect failed (%d)", errno);
+                return;
+            }
+        }
+        *(uint32_t *)target = kNop;
+        __builtin___clear_cache((char *)target, (char *)(target + 4));
+        mprotect((void *)page, 0x4000, PROT_READ | PROT_EXEC);
+        SpliceKit_log(@"CloudKit trap patch: brk #1 -> nop at %p", (void *)target);
+        return;
+    }
+    SpliceKit_log(@"CloudKit trap patch: CloudKit image not found");
+}
+
+static id SpliceKit_cloudKitNil(id self, SEL _cmd) { (void)self; (void)_cmd; return nil; }
+
+static void SpliceKit_guardCloudKitContainers(void) {
+    SpliceKit_origSecTaskCopyValueForEntitlement = NULL;
+    {
+        void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+        if (security) {
+            SpliceKit_origSecTaskCopyValueForEntitlement =
+                (CFTypeRef (*)(SecTaskRef, CFStringRef, CFErrorRef *))dlsym(security, "SecTaskCopyValueForEntitlement");
+        }
+    }
+    SpliceKit_log(@"Entitlement interpose: original=%p", (void *)SpliceKit_origSecTaskCopyValueForEntitlement);
+
+    // The nil-container swizzles are opt-in: with them CloudKit is handed a nil
+    // container and traps inside -[CKDatabase ...], which is worse than the
+    // entitlement problem we are trying to solve.
+    if (![[[NSProcessInfo processInfo] environment][@"SPLICEKIT_NIL_CKCONTAINER"] boolValue]) return;
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CloudKit.framework/CloudKit", RTLD_LAZY);
+        if (!handle) {
+            SpliceKit_log(@"CloudKit guard: framework not loadable — skipping");
+            return;
+        }
+        Class container = objc_getClass("CKContainer");
+        if (!container) {
+            SpliceKit_log(@"CloudKit guard: CKContainer missing — skipping");
+            return;
+        }
+        Method withIdentifier = class_getClassMethod(container, @selector(containerWithIdentifier:));
+        if (withIdentifier) {
+            method_setImplementation(withIdentifier, (IMP)SpliceKit_cloudKitNil);
+            SpliceKit_log(@"CloudKit guard: +[CKContainer containerWithIdentifier:] -> nil");
+        }
+        Method shared = class_getClassMethod(container, @selector(defaultContainer));
+        if (shared) {
+            method_setImplementation(shared, (IMP)SpliceKit_cloudKitNil);
+            SpliceKit_log(@"CloudKit guard: +[CKContainer defaultContainer] -> nil");
+        }
+    });
+}
+
 static void SpliceKit_handleSubscriptionValidation(void) {
     SpliceKit_log(@"Checking subscription status...");
 
@@ -4078,6 +4217,8 @@ __attribute__((constructor))
 static void SpliceKit_init(void) {
     SpliceKit_initLogging();
     SpliceKit_sentrySetLaunchPhase(@"constructor");
+    SpliceKit_neutralizeCloudKitEntitlementTrap();
+    SpliceKit_guardCloudKitContainers();
 
     SpliceKit_log(@"================================================");
     SpliceKit_log(@"SpliceKit v%s initializing...", SPLICEKIT_VERSION);

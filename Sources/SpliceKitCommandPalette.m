@@ -94,22 +94,51 @@ static NSColor *FCPPaletteColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
 }
 
-static NSView *FCPCreateGlassContainerView(NSRect frame, NSVisualEffectMaterial fallbackMaterial, CGFloat cornerRadius) {
-    Class glassClass = NSClassFromString(@"NSGlassContainerView");
-    NSView *view = nil;
-    if (glassClass && [glassClass isSubclassOfClass:[NSView class]]) {
-        view = [[glassClass alloc] initWithFrame:frame];
-    } else {
-        NSVisualEffectView *effectView = [[NSVisualEffectView alloc] initWithFrame:frame];
-        effectView.material = fallbackMaterial;
-        effectView.state = NSVisualEffectStateActive;
-        effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        view = effectView;
-    }
+// Opaque surface ramp. Every surface that carries text is filled with alpha 1.0 so
+// the viewer or timeline behind the palette can never bleed through. The values are
+// the palette's bluish dark tones; the decorative gradients layered on top keep the
+// original sheen, but they now tint a solid fill instead of a see-through one.
+static NSColor *FCPPaletteSurfacePanel(void) {
+    return FCPPaletteColor(0.059, 0.075, 0.125, 1.0);           // #0F1320
+}
+static NSColor *FCPPaletteSurfaceSearch(void) {
+    return FCPPaletteColor(0.102, 0.125, 0.196, 1.0);           // #1A2032
+}
+static NSColor *FCPPaletteSurfaceSearchActive(void) {
+    return FCPPaletteColor(0.122, 0.157, 0.267, 1.0);           // #1F2844
+}
+static NSColor *FCPPaletteSurfaceOrb(void) {
+    return FCPPaletteColor(0.122, 0.153, 0.251, 1.0);           // #1F2740
+}
+static NSColor *FCPPaletteSurfaceCard(void) {
+    return FCPPaletteColor(0.078, 0.098, 0.165, 1.0);           // #14192A
+}
+static NSColor *FCPPaletteSurfaceCardSelected(void) {
+    return FCPPaletteColor(0.149, 0.188, 0.302, 1.0);           // #26304D
+}
+static NSColor *FCPPaletteSurfaceBubble(void) {
+    return FCPPaletteColor(0.090, 0.114, 0.180, 1.0);           // #171D2E
+}
+static NSColor *FCPPaletteSurfaceBubbleEmphasis(void) {
+    return FCPPaletteColor(0.137, 0.173, 0.278, 1.0);           // #232C47
+}
+static NSColor *FCPPaletteSurfacePill(void) {
+    return FCPPaletteColor(0.106, 0.133, 0.216, 1.0);           // #1B2237
+}
+static NSColor *FCPPaletteSurfacePlatter(void) {
+    return FCPPaletteColor(0.086, 0.106, 0.169, 1.0);           // #161B2B
+}
+
+// Plain layer-backed container with a solid fill. Earlier this returned an
+// NSVisualEffectView blending with what was behind the window, which made the whole
+// palette translucent: labels sat on top of live video and were unreadable.
+static NSView *FCPCreateOpaqueContainerView(NSRect frame, NSColor *fillColor, CGFloat cornerRadius) {
+    NSView *view = [[NSView alloc] initWithFrame:frame];
 
     view.wantsLayer = YES;
     view.layer.cornerRadius = cornerRadius;
     view.layer.masksToBounds = YES;
+    view.layer.backgroundColor = fillColor.CGColor;
 
     SEL cornerRadiusSelector = NSSelectorFromString(@"_setMaterialCornerRadius:");
     if ([view respondsToSelector:cornerRadiusSelector]) {
@@ -324,7 +353,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
         self.wantsLayer = YES;
         self.layer.cornerRadius = 14.0;
         self.layer.masksToBounds = YES;
-        self.layer.backgroundColor = FCPPaletteColor(0.12, 0.15, 0.26, 0.34).CGColor;
+        self.layer.backgroundColor = FCPPaletteSurfaceOrb().CGColor;
 
         NSURL *blobURL = FCPCommandPaletteSiriBlobURL();
         if (blobURL) {
@@ -468,7 +497,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 
         _shortcutLabel = [NSTextField labelWithString:@""];
         _shortcutLabel.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightMedium];
-        _shortcutLabel.textColor = FCPPaletteColor(0.88, 0.92, 1.0, 0.54);
+        _shortcutLabel.textColor = FCPPaletteColor(0.88, 0.92, 1.0, 0.62);
         _shortcutLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _shortcutLabel.alignment = NSTextAlignmentRight;
 
@@ -541,14 +570,14 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
     self.iconPlate.layer.borderWidth = 1.0;
 
     if (selected) {
-        self.cardView.layer.backgroundColor = FCPPaletteColor(0.16, 0.20, 0.36, 0.58).CGColor;
+        self.cardView.layer.backgroundColor = FCPPaletteSurfaceCardSelected().CGColor;
         self.cardView.layer.borderColor = FCPPaletteColor(0.72, 0.84, 1.0, 0.22).CGColor;
         self.cardView.layer.shadowColor = FCPPaletteColor(0.20, 0.30, 0.60, 0.36).CGColor;
         self.cardView.layer.shadowOpacity = 0.28;
         self.cardView.layer.shadowRadius = 10.0;
         self.cardView.layer.shadowOffset = CGSizeZero;
     } else {
-        self.cardView.layer.backgroundColor = FCPPaletteColor(0.04, 0.05, 0.07, 0.42).CGColor;
+        self.cardView.layer.backgroundColor = FCPPaletteSurfaceCard().CGColor;
         self.cardView.layer.borderColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.08).CGColor;
         self.cardView.layer.shadowOpacity = 0.0;
     }
@@ -657,7 +686,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 
 #pragma mark - Bubble Stage Views
 
-@interface SpliceKitSuggestionBubbleView : NSVisualEffectView
+@interface SpliceKitSuggestionBubbleView : NSView
 @property (nonatomic, strong) NSView *iconPlate;
 @property (nonatomic, strong) NSImageView *iconView;
 @property (nonatomic, strong) NSTextField *titleLabel;
@@ -669,15 +698,12 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.material = NSVisualEffectMaterialMenu;
-        self.state = NSVisualEffectStateActive;
-        self.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         self.wantsLayer = YES;
         self.layer.cornerRadius = 18.0;
         self.layer.masksToBounds = YES;
         self.layer.borderWidth = 1.0;
         self.layer.borderColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.08).CGColor;
-        self.layer.backgroundColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.012).CGColor;
+        self.layer.backgroundColor = FCPPaletteSurfaceBubble().CGColor;
         self.translatesAutoresizingMaskIntoConstraints = NO;
 
         _iconPlate = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -728,8 +754,8 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
     self.iconPlate.layer.borderWidth = 1.0;
     self.iconPlate.layer.borderColor = [accent colorWithAlphaComponent:0.18].CGColor;
     self.layer.backgroundColor = (emphasis
-        ? FCPPaletteColor(0.25, 0.31, 0.55, 0.10)
-        : FCPPaletteColor(1.0, 1.0, 1.0, 0.012)).CGColor;
+        ? FCPPaletteSurfaceBubbleEmphasis()
+        : FCPPaletteSurfaceBubble()).CGColor;
     self.layer.borderColor = (emphasis
         ? [accent colorWithAlphaComponent:0.24].CGColor
         : FCPPaletteColor(1.0, 1.0, 1.0, 0.12).CGColor);
@@ -737,7 +763,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 
 @end
 
-@interface SpliceKitLatencyPillView : NSVisualEffectView
+@interface SpliceKitLatencyPillView : NSView
 @property (nonatomic, strong) NSTextField *titleLabel;
 @property (nonatomic, strong) CAGradientLayer *shimmerLayer;
 - (void)configureWithText:(NSString *)text;
@@ -748,15 +774,12 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.material = NSVisualEffectMaterialMenu;
-        self.state = NSVisualEffectStateActive;
-        self.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         self.wantsLayer = YES;
         self.layer.cornerRadius = 20.0;
         self.layer.masksToBounds = YES;
         self.layer.borderWidth = 1.0;
         self.layer.borderColor = FCPPaletteColor(0.72, 0.84, 1.0, 0.18).CGColor;
-        self.layer.backgroundColor = FCPPaletteColor(0.23, 0.29, 0.50, 0.08).CGColor;
+        self.layer.backgroundColor = FCPPaletteSurfacePill().CGColor;
         self.translatesAutoresizingMaskIntoConstraints = NO;
 
         _titleLabel = [NSTextField labelWithString:@""];
@@ -805,7 +828,7 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 
 @end
 
-@interface SpliceKitResultPlatterView : NSVisualEffectView
+@interface SpliceKitResultPlatterView : NSView
 @property (nonatomic, strong) NSView *iconPlate;
 @property (nonatomic, strong) NSImageView *iconView;
 @property (nonatomic, strong) NSTextField *badgeLabel;
@@ -825,15 +848,12 @@ static void FCPSelectSingleTableRow(NSTableView *tableView, NSInteger row) {
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.material = NSVisualEffectMaterialMenu;
-        self.state = NSVisualEffectStateActive;
-        self.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         self.wantsLayer = YES;
         self.layer.cornerRadius = 24.0;
         self.layer.masksToBounds = YES;
         self.layer.borderWidth = 1.0;
         self.layer.borderColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.10).CGColor;
-        self.layer.backgroundColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.015).CGColor;
+        self.layer.backgroundColor = FCPPaletteSurfacePlatter().CGColor;
         self.translatesAutoresizingMaskIntoConstraints = NO;
 
         _iconPlate = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1517,9 +1537,10 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 
 #pragma mark - Panel UI
 //
-// Builds the floating panel lazily on first show. The panel uses a
-// vibrancy background (NSVisualEffectMaterialMenu) to match macOS system
-// panels, with a rounded-corner mask for that modern look.
+// Builds the floating panel lazily on first show. Every surface that carries text
+// is filled with a solid, opaque color (see FCPPaletteSurface*) and only the
+// decorative gradients stay translucent, so the editor behind the panel never
+// shows through the labels. Rounded-corner masks are applied per surface.
 //
 
 - (void)buildPanelIfNeeded {
@@ -1555,11 +1576,10 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     panel.contentView.wantsLayer = YES;
     panel.contentView.layer.backgroundColor = NSColor.clearColor.CGColor;
 
-    NSView *bg = FCPCreateGlassContainerView(panel.contentView.bounds, NSVisualEffectMaterialHUDWindow, 30.0);
+    NSView *bg = FCPCreateOpaqueContainerView(panel.contentView.bounds, FCPPaletteSurfacePanel(), 30.0);
     bg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     bg.layer.borderWidth = 1.0;
     bg.layer.borderColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.10).CGColor;
-    bg.layer.backgroundColor = FCPPaletteColor(0.02, 0.03, 0.06, 0.075).CGColor;
     bg.layer.shadowColor = NSColor.blackColor.CGColor;
     bg.layer.shadowOpacity = 0.14;
     bg.layer.shadowRadius = 24.0;
@@ -1580,10 +1600,9 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     [bg.layer addSublayer:shellTint];
     self.shellTintLayer = shellTint;
 
-    NSView *searchChrome = FCPCreateGlassContainerView(NSZeroRect, NSVisualEffectMaterialMenu, 24.0);
+    NSView *searchChrome = FCPCreateOpaqueContainerView(NSZeroRect, FCPPaletteSurfaceSearch(), 24.0);
     searchChrome.layer.borderWidth = 1.0;
     searchChrome.layer.borderColor = FCPPaletteColor(1.0, 1.0, 1.0, 0.12).CGColor;
-    searchChrome.layer.backgroundColor = FCPPaletteColor(0.10, 0.12, 0.22, 0.075).CGColor;
     searchChrome.layer.shadowColor = NSColor.blackColor.CGColor;
     searchChrome.layer.shadowOpacity = 0.08;
     searchChrome.layer.shadowRadius = 14.0;
@@ -1653,7 +1672,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     SpliceKitCommandSearchField *searchField = [[SpliceKitCommandSearchField alloc] initWithFrame:NSZeroRect];
     searchField.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Ask SpliceKit or type a command"
                                                                               attributes:@{
-        NSForegroundColorAttributeName: FCPPaletteColor(0.92, 0.95, 1.0, 0.42),
+        NSForegroundColorAttributeName: FCPPaletteColor(0.92, 0.95, 1.0, 0.60),
         NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold]
     }];
     searchField.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
@@ -1891,8 +1910,8 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         ? FCPPaletteColor(0.58, 0.80, 1.0, 0.34)
         : (self.aiLoading ? FCPPaletteColor(0.69, 0.73, 1.0, 0.24) : FCPPaletteColor(1.0, 1.0, 1.0, 0.18));
     NSColor *background = self.dictationActive
-        ? FCPPaletteColor(0.20, 0.25, 0.40, 0.12)
-        : FCPPaletteColor(0.10, 0.12, 0.22, 0.065);
+        ? FCPPaletteSurfaceSearchActive()
+        : FCPPaletteSurfaceSearch();
 
     self.searchChromeView.layer.borderColor = border.CGColor;
     self.searchChromeView.layer.backgroundColor = background.CGColor;
@@ -2333,7 +2352,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
     self.searchField.stringValue = @"";
     self.searchField.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Ask SpliceKit or type a command"
                                                                                   attributes:@{
-        NSForegroundColorAttributeName: FCPPaletteColor(0.92, 0.95, 1.0, 0.42),
+        NSForegroundColorAttributeName: FCPPaletteColor(0.92, 0.95, 1.0, 0.60),
         NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold]
     }];
     self.inBrowseMode = NO;
