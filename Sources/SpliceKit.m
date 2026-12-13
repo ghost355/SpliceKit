@@ -67,8 +67,21 @@ static NSString *SpliceKit_logTimestamp(void) {
 static void SpliceKit_initLogging(void) {
     sLogQueue = dispatch_queue_create("com.splicekit.log", DISPATCH_QUEUE_SERIAL);
 
-    NSString *logDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/SpliceKit"];
+    // Inside an App Store app the sandbox redirects NSHomeDirectory to the
+    // container, so the traditional ~/Library/Logs path silently stays empty.
+    // Prefer the container location when one exists, fall back to the real home.
+    NSString *baseHome = NSHomeDirectory();
+    NSString *containerHome = [NSString stringWithFormat:@"/Users/%@/Library/Containers/com.apple.FinalCutApp/Data",
+                               NSUserName()];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:containerHome]) {
+        containerHome = baseHome;
+    }
+    NSString *logDir = [containerHome stringByAppendingPathComponent:@"Library/Logs/SpliceKit"];
     [[NSFileManager defaultManager] createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![[NSFileManager defaultManager] isWritableFileAtPath:logDir]) {
+        logDir = [baseHome stringByAppendingPathComponent:@"Library/Logs/SpliceKit"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
     sLogPath = [logDir stringByAppendingPathComponent:@"splicekit.log"];
 
     // Rotate: keep the previous launch's log so crash-on-startup is diagnosable.
@@ -4081,6 +4094,11 @@ static void SpliceKit_neutralizeCloudKitEntitlementTrap(void) {
 static id SpliceKit_cloudKitNil(id self, SEL _cmd) { (void)self; (void)_cmd; return nil; }
 
 static void SpliceKit_guardCloudKitContainers(void) {
+    // The interpose is only useful for a copy whose own signature lost Apple's
+    // entitlements. With the App Store signature intact (framework-injection
+    // route) it must stay dormant, or CloudKit sees fabricated entitlements.
+    if (![[[NSProcessInfo processInfo] environment][@"SPLICEKIT_FAKE_ENTITLEMENTS"] boolValue]) return;
+
     SpliceKit_origSecTaskCopyValueForEntitlement = NULL;
     {
         void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
