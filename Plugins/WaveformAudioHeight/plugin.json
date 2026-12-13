@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.waveform-audio-height",
+  "name": "Waveform Audio Height",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Audio-only timeline clips draw their waveform at 90% of the clip height (configurable). Clips with video are untouched.",
+  "entry": {
+    "native": "WaveformAudioHeight.dylib"
+  }
+}

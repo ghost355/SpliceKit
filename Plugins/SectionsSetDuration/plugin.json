@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.sections-set-duration",
+  "name": "Sections: Set Duration",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Adds 'Set Duration…' to the Sections bar context menu, so a section length can be typed instead of dragged.",
+  "entry": {
+    "native": "SectionsSetDuration.dylib"
+  }
+}
