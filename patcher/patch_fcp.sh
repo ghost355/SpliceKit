@@ -350,8 +350,9 @@ step "Step 4: Injecting dylib into FCP binary"
 
 BINARY="$MODDED_APP/Contents/MacOS/Final Cut Pro"
 
-# Check if already injected
-if otool -L "$BINARY" 2>/dev/null | grep -q SpliceKit; then
+# Check if already injected (match the exact install name; a plain "SpliceKit"
+# grep can hit unrelated strings and silently skip injection)
+if otool -L "$BINARY" 2>/dev/null | awk '{print $1}' | grep -qx '@rpath/SpliceKit.framework/Versions/A/SpliceKit'; then
     log "Already injected (skipping)"
 else
     # Build insert_dylib if needed
@@ -464,6 +465,17 @@ log "CloudContent defaults set"
 /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$MODDED_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$MODDED_APP/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'" "$MODDED_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'" "$MODDED_APP/Contents/Info.plist" 2>/dev/null || true
 log "Speech recognition and microphone permissions configured"
+
+# The PlistBuddy edits above rewrite Contents/Info.plist, which invalidates the
+# signature applied in Step 5 (macOS then refuses the bundle: "invalid
+# Info.plist (plist or signature have been modified)"). Re-seal the app now
+# that the plist is final.
+info "Re-signing after Info.plist changes..."
+if ! sign_modded_app "$SIGN_IDENTITY"; then
+    err "Re-signing after Info.plist changes failed"
+    exit 1
+fi
+log "Signature re-applied"
 
 # ============================================================
 # Step 7: Create MCP config
