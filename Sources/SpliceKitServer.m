@@ -16031,6 +16031,47 @@ static NSDictionary *SpliceKit_handleRolesAssign(NSDictionary *params) {
     return SpliceKit_handleMenuExecute(@{@"menuPath": @[@"Modify", menuCategory, roleName]});
 }
 
+
+#pragma mark - Keywords
+
+// Присваивает ключевые слова диапазону таймлайна.
+// params: names:[...], start_seconds, end_seconds (опционально: если end<=start,
+// берётся диапазон от нуля до start, что соответствует одному кадру).
+static NSDictionary *SpliceKit_handleKeywordsAdd(NSDictionary *params) {
+    NSArray *names = params[@"names"];
+    if (![names isKindOfClass:[NSArray class]] || names.count == 0) {
+        return @{@"error": @"names: массив строк обязателен"};
+    }
+    id timeline = SpliceKit_getActiveTimelineModule();
+    if (!timeline) return @{@"error": @"нет активного таймлайна"};
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"sequence"));
+    if (!sequence) return @{@"error": @"проект не открыт"};
+
+    double start = [params[@"start_seconds"] doubleValue];
+    double end = [params[@"end_seconds"] doubleValue];
+    if (end <= start) end = start + 1.0 / 25.0;
+
+    CMTime startTime = CMTimeMakeWithSeconds(start, 2500);
+    CMTime duration = CMTimeMakeWithSeconds(end - start, 2500);
+    CMTimeRange range = CMTimeRangeMake(startTime, duration);
+
+    NSError *error = nil;
+    SEL sel = NSSelectorFromString(@"actionAddKeywordsWithNames:forRange:animationHint:error:");
+    if (![sequence respondsToSelector:sel]) {
+        return @{@"error": @"метод actionAddKeywordsWithNames недоступен в этой версии FCP"};
+    }
+    typedef BOOL (*KeywordFn)(id, SEL, NSArray *, CMTimeRange, id, NSError **);
+    BOOL ok = ((KeywordFn)objc_msgSend)(sequence, sel, names, range, nil, &error);
+
+    return @{
+        @"ok": @(ok),
+        @"names": names,
+        @"start": @(start),
+        @"end": @(end),
+        @"error": error ? error.localizedDescription : [NSNull null],
+    };
+}
+
 #pragma mark - Mixer Handlers
 
 // Helper: get effectStack from a clip, handling compound clips
@@ -28495,6 +28536,8 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     // roles.* namespace
     else if ([method isEqualToString:@"roles.assign"]) {
         result = SpliceKit_handleRolesAssign(params);
+    } else if ([method isEqualToString:@"keywords.add"]) {
+        result = SpliceKit_handleKeywordsAdd(params);
     }
     // mixer.* namespace
     else if ([method isEqualToString:@"mixer.getState"]) {
