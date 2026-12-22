@@ -3816,8 +3816,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.deleteSilencesButton.enabled = NO;
     });
 
-    [self requestSpeechAuthorizationWithCompletion:^(BOOL authorized) {
-        if (!authorized) {
+    // Parakeet / FCP Native run fully on-device; they must not be gated behind
+    // Apple Speech authorization (unavailable in injected/modified bundles).
+    BOOL needsSpeechAuth = (self.engine == SpliceKitTranscriptEngineAppleSpeech);
+    void (^runTranscription)(BOOL) = ^(BOOL authorized) {
+        if (needsSpeechAuth && !authorized) {
             [self openSpeechRecognitionSettings];
             [self setErrorState:@"Speech recognition not authorized. Opening System Settings..."];
             return;
@@ -3864,7 +3867,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 self.refreshButton.enabled = YES;
             });
         }];
-    }];
+    };
+
+    if (needsSpeechAuth) {
+        [self requestSpeechAuthorizationWithCompletion:runTranscription];
+    } else {
+        runTranscription(YES);
+    }
 }
 
 #pragma mark - Text View Display
