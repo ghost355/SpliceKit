@@ -169,11 +169,15 @@ pieces from [LateNite SpliceKit v4.1.0-build-3](https://github.com/latenitefilms
   against the current 3.3.9 bridge.
 - `make tools` now also builds `beat-detector` (used by the v4 MCP audio tools).
 - The fork's Python `braw_probe` tool is kept alongside the v4 Python server.
+- `Plugins/RolesBasedMixer/` (Role Bus 1.1, MIT) and `Plugins/EditorToolkit/`
+  (14 native plugins) imported from v4, together with
+  `Sources/SpliceKitMenuResolver.h` and `Scripts/developer-tools.sh`.
+  `RoleBus.dylib` and all 14 EditorToolkit plugins compile from source here.
+  Install them separately with their own `install.sh` scripts after quitting FCP.
 
-Not ported from v4: its patcher/framework rewrite, optional RolesBasedMixer /
-EditorToolkit plugins, and v4-only bridge methods. MCP tools that require
-`timeline.captureBladeTarget` (`beat_sync_blade` live edits),
-`fcpxml.captureImportDestination` (guarded XML import) or the newer
+Not ported from v4: its patcher/framework rewrite and v4-only bridge methods.
+MCP tools that require `timeline.captureBladeTarget` (`beat_sync_blade` live
+edits), `fcpxml.captureImportDestination` (guarded XML import) or the newer
 `visionpro.*` methods will report method-not-found against the 3.3.9 bridge.
 
 Rollback: `git checkout main` (or `git switch main`); the installed FCP
