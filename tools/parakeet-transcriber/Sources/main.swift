@@ -160,7 +160,9 @@ if let modelIdx = args.firstIndex(of: "--model"), modelIdx + 1 < args.count {
     switch args[modelIdx + 1].lowercased() {
     case "v2": modelVersion = .v2
     case "v3": modelVersion = .v3
-    case "110m", "tdtctc110m": modelVersion = .tdtCtc110m
+    case "110m", "tdtctc110m":
+        printError("Model '110m' is not available in this FluidAudio build — using v3")
+        modelVersion = .v3
     default: printError("Unknown model version '\(args[modelIdx + 1])' — using v3")
     }
 }
@@ -168,6 +170,24 @@ if let modelIdx = args.firstIndex(of: "--model"), modelIdx + 1 < args.count {
 // Determine input files
 struct BatchEntry {
     let file: String
+}
+
+// Diarization tuning flags
+var diarThreshold: Double = 0.45
+var diarMinSpeakers: Int? = 2
+var diarMaxSpeakers: Int? = nil
+var diarNumSpeakers: Int? = nil
+if let i = args.firstIndex(of: "--diar-threshold"), i + 1 < args.count, let v = Double(args[i + 1]) {
+    diarThreshold = v
+}
+if let i = args.firstIndex(of: "--diar-min"), i + 1 < args.count, let v = Int(args[i + 1]) {
+    diarMinSpeakers = v
+}
+if let i = args.firstIndex(of: "--diar-max"), i + 1 < args.count, let v = Int(args[i + 1]) {
+    diarMaxSpeakers = v
+}
+if let i = args.firstIndex(of: "--diar-num"), i + 1 < args.count, let v = Int(args[i + 1]) {
+    diarNumSpeakers = v
 }
 
 var batchEntries: [BatchEntry] = []
@@ -210,7 +230,6 @@ Task {
         switch modelVersion {
         case .v2: versionName = "v2 (English)"
         case .v3: versionName = "v3 (Multilingual)"
-        case .tdtCtc110m: versionName = "110M (Compact)"
         default: versionName = "\(modelVersion)"
         }
         // Check if models need downloading
@@ -218,9 +237,8 @@ Task {
             .appendingPathComponent("FluidAudio/Models")
         let versionFolder: String
         switch modelVersion {
-        case .v2: versionFolder = "parakeet-tdt-0.6b-v2"
-        case .v3: versionFolder = "parakeet-tdt-0.6b-v3"
-        case .tdtCtc110m: versionFolder = "parakeet-tdt-ctc-110m"
+        case .v2: versionFolder = "parakeet-tdt-0.6b-v2-coreml"
+        case .v3: versionFolder = "parakeet-tdt-0.6b-v3-coreml"
         default: versionFolder = "parakeet-\(modelVersion)"
         }
         let modelPath = modelDir.appendingPathComponent(versionFolder)
@@ -256,7 +274,7 @@ Task {
 
         let manager = AsrManager(config: .default)
         do {
-            try await manager.loadModels(models)
+            try await manager.initialize(models: models)
         } catch {
             printError("Failed to initialize Parakeet engine: \(error.localizedDescription)")
             printError("TIP: This may happen on Intel Macs (Neural Engine required) or with insufficient RAM.")
@@ -270,8 +288,10 @@ Task {
         if detectSpeakers {
             if showProgress { reportProgress(0.17, "Downloading speaker detection models (first time only)...") }
             var config = OfflineDiarizerConfig()
-            config.clustering.threshold = 0.45
-            config.clustering.minSpeakers = 2
+            config.clustering.threshold = diarThreshold
+            config.clustering.minSpeakers = diarMinSpeakers
+            config.clustering.maxSpeakers = diarMaxSpeakers
+            config.clustering.numSpeakers = diarNumSpeakers
             config.segmentation.stepRatio = 0.1
             sharedDiarizer = OfflineDiarizerManager(config: config)
             do {
