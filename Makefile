@@ -43,6 +43,7 @@ PROAPP_SUPPORT_FRAMEWORK = $(MODDED_APP)/Contents/Frameworks/ProAppSupport.frame
 
 SILENCE_DETECTOR = $(BUILD_DIR)/silence-detector
 STRUCTURE_ANALYZER = $(BUILD_DIR)/structure-analyzer
+BEAT_DETECTOR = $(BUILD_DIR)/beat-detector
 MIXER_APP = $(BUILD_DIR)/SpliceKitMixer
 AUDIO_BUS_PROBE_DIR = tools/audio-bus-probe-au
 AUDIO_BUS_PROBE_COMPONENT = $(BUILD_DIR)/SpliceKitAudioBusProbe.component
@@ -119,13 +120,13 @@ MKV_FRAMEWORKS = -framework Foundation -framework CoreFoundation -framework Core
 MKV_CFLAGS = $(ARCHS) $(MIN_VERSION) -fno-objc-arc -fmodules -fmodules-cache-path=$(abspath $(MODULE_CACHE_DIR)) -std=c++17 $(DEBUG_FLAGS) -fvisibility=hidden -Wno-deprecated-declarations -I $(MKV_SOURCE_DIR) -I $(MKV_PRIVATE_DIR) -I $(MKV_LIBWEBM_DIR)
 MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
-.PHONY: all clean deploy launch tools url-import-tools audio-bus-probe install-audio-bus-probe uninstall-audio-bus-probe symbols braw-prototype braw-raw-processor vp9-prototype mkv-prototype mcp-setup mcp-doctor
+.PHONY: all clean deploy launch tools url-import-tools audio-bus-probe install-audio-bus-probe uninstall-audio-bus-probe symbols braw-prototype braw-raw-processor vp9-prototype mkv-prototype mcp-setup mcp-doctor mcp-native
 
 all: $(OUTPUT)
 
 symbols: $(DSYM)
 
-tools: $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(MIXER_APP)
+tools: $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(BEAT_DETECTOR) $(MIXER_APP)
 
 audio-bus-probe: $(AUDIO_BUS_PROBE_BINARY)
 	@echo "Built: $(AUDIO_BUS_PROBE_COMPONENT)"
@@ -158,6 +159,25 @@ uninstall-audio-bus-probe:
 MCP_VENV ?= $(HOME)/.venvs/splicekit-mcp
 MCP_PYTHON = $(MCP_VENV)/bin/python
 MCP_REQUIREMENTS = mcp/requirements.txt
+
+# Native Swift MCP server (v4 import) — built to build/mcp/splicekit-mcp
+MCP_NATIVE_OUTPUT = $(BUILD_DIR)/mcp
+MCP_NATIVE_BINARY = $(MCP_NATIVE_OUTPUT)/splicekit-mcp
+MCP_NATIVE_CATALOG = mcp/Sources/SpliceKitMCP/Catalog.json
+MCP_NATIVE_BUILD = swift build --package-path mcp --product splicekit-mcp --configuration release --only-use-versions-from-resolved-file
+
+mcp-native: $(MCP_NATIVE_BINARY) $(MCP_NATIVE_OUTPUT)/Catalog.json
+	@echo "[mcp-native] Built: $(abspath $(MCP_NATIVE_BINARY))"
+
+$(MCP_NATIVE_OUTPUT):
+	@mkdir -p "$@"
+
+$(MCP_NATIVE_BINARY): mcp/Package.swift mcp/Package.resolved $(wildcard mcp/Sources/SpliceKitMCP/*.swift) $(MCP_NATIVE_CATALOG) | $(MCP_NATIVE_OUTPUT)
+	@$(MCP_NATIVE_BUILD)
+	@cp "$$($(MCP_NATIVE_BUILD) --show-bin-path)/splicekit-mcp" "$@"
+
+$(MCP_NATIVE_OUTPUT)/Catalog.json: $(MCP_NATIVE_CATALOG) | $(MCP_NATIVE_OUTPUT)
+	@cp "$<" "$@"
 
 mcp-setup:
 	@PY="$$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"; \
@@ -245,6 +265,10 @@ $(SILENCE_DETECTOR): tools/silence-detector.swift | $(BUILD_DIR)
 $(STRUCTURE_ANALYZER): tools/structure-analyzer.swift | $(BUILD_DIR)
 	swiftc -O -suppress-warnings -o $(STRUCTURE_ANALYZER) tools/structure-analyzer.swift
 	@echo "Built: $(STRUCTURE_ANALYZER)"
+
+$(BEAT_DETECTOR): tools/beat-detector.swift | $(BUILD_DIR)
+	swiftc -O -suppress-warnings -o $(BEAT_DETECTOR) tools/beat-detector.swift
+	@echo "Built: $(BEAT_DETECTOR)"
 
 MIXER_SOURCES = $(wildcard tools/mixer-app/*.swift)
 $(MIXER_APP): $(MIXER_SOURCES) | $(BUILD_DIR)
@@ -412,6 +436,7 @@ deploy: $(OUTPUT) $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(MIXER_APP) braw-pr
 	@$(MAKE) url-import-tools
 	@cp $(SILENCE_DETECTOR) "$(TOOLS_DIR)/silence-detector" 2>/dev/null || true
 	@cp $(STRUCTURE_ANALYZER) "$(TOOLS_DIR)/structure-analyzer" 2>/dev/null || true
+	@cp $(BEAT_DETECTOR) "$(TOOLS_DIR)/beat-detector" 2>/dev/null || true
 	@cp $(MIXER_APP) "$(TOOLS_DIR)/SpliceKitMixer" 2>/dev/null || true
 	@if [ -f "$(PARAKEET_RELEASE_BIN)" ]; then \
 		cp "$(PARAKEET_RELEASE_BIN)" "$(TOOLS_DIR)/parakeet-transcriber"; \

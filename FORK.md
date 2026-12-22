@@ -152,3 +152,30 @@ git merge upstream/main      # or rebase the fork commits on top
 The changes above are deliberately small and mostly additive; the only
 functional interception into upstream code paths is the CloudKit gating (3) and
 the logging changes (4, 5).
+
+---
+
+## 11. SpliceKit v4 MCP import (`v4-port` branch)
+
+A separate branch `v4-port` (branched from `main`, not merged) imports useful
+pieces from [LateNite SpliceKit v4.1.0-build-3](https://github.com/latenitefilms/SpliceKit):
+
+- `mcp/` now contains the v4 native Swift MCP server (`mcp/Sources/SpliceKitMCP/`,
+  `Catalog.json` — 189 tools, 10 resources, 7 prompts), the updated Python MCP
+  server, OTIO adapter (`mcp/otio-adapter`, `mcp/otio_adapter.py`) and the
+  `Compatibility/server.py` shim.
+- `make mcp-native` builds `build/mcp/splicekit-mcp` (+ `Catalog.json`).
+  `build/mcp/splicekit-mcp --check` prints 189 tools; MCP `bridge_status` works
+  against the current 3.3.9 bridge.
+- `make tools` now also builds `beat-detector` (used by the v4 MCP audio tools).
+- The fork's Python `braw_probe` tool is kept alongside the v4 Python server.
+
+Not ported from v4: its patcher/framework rewrite, optional RolesBasedMixer /
+EditorToolkit plugins, and v4-only bridge methods. MCP tools that require
+`timeline.captureBladeTarget` (`beat_sync_blade` live edits),
+`fcpxml.captureImportDestination` (guarded XML import) or the newer
+`visionpro.*` methods will report method-not-found against the 3.3.9 bridge.
+
+Rollback: `git checkout main` (or `git switch main`); the installed FCP
+framework is untouched until a new `make all` build is explicitly deployed.
+
