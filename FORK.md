@@ -174,6 +174,11 @@ pieces from [LateNite SpliceKit v4.1.0-build-3](https://github.com/latenitefilms
   `Sources/SpliceKitMenuResolver.h` and `Scripts/developer-tools.sh`.
   `RoleBus.dylib` and all 14 EditorToolkit plugins compile from source here.
   Install them separately with their own `install.sh` scripts after quitting FCP.
+- `Sources/SpliceKitPlugins.m` updated from v4: stable plugin API storage
+  (heap-allocated IDs/paths instead of stack pointers), stricter manifest
+  validation, deterministic discovery order, duplicate-ID skip and dependency
+  load-failure tracking. Verified by loading all 15 imported plugins in FCP 13.0
+  against an empty test library.
 
 Not ported from v4: its patcher/framework rewrite and v4-only bridge methods.
 MCP tools that require `timeline.captureBladeTarget` (`beat_sync_blade` live
