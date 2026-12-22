@@ -1906,6 +1906,198 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
                                 : @"Failed to open file"};
 }
 
+#pragma mark - Library Clip Range/Keyword handlers
+//
+// Trim a library (event) media clip and add keyword ranges. FCP's FCPXML importer
+// ignores asset-clip start values for event items, so trims must be applied on
+// the model: sequence -> primaryObject (FFAnchoredCollection) -> setClippedRange:.
+// The generic invoker cannot pass CMTimeRange structs, hence dedicated methods.
+
+static SpliceKit_CMTime SpliceKit_makeCMTime(double seconds, int timescale) {
+    SpliceKit_CMTime t;
+    t.value = (long long)llround(seconds * (double)timescale);
+    t.timescale = timescale;
+    t.flags = 1; // kCMTimeFlags_Valid
+    t.epoch = 0;
+    return t;
+}
+
+NSDictionary *SpliceKit_handleGetClipRange(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    id seq = SpliceKit_resolveHandle(handle);
+    if (!seq) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id col = seq;
+            if ([seq respondsToSelector:@selector(primaryObject)]) {
+                id po = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(primaryObject));
+                if (po) col = po;
+            }
+            if (![col respondsToSelector:@selector(clippedRange)]) {
+                result = @{@"error": @"no clippedRange"};
+                return;
+            }
+            SpliceKit_CMTimeRange r = ((SpliceKit_CMTimeRange (*)(id, SEL))objc_msgSend)(col, @selector(clippedRange));
+            double st = (double)r.start.value / (double)r.start.timescale;
+            double du = (double)r.duration.value / (double)r.duration.timescale;
+            result = @{@"status": @"ok", @"start": @(st), @"duration": @(du),
+                       @"startValue": @(r.start.value), @"startTimescale": @(r.start.timescale),
+                       @"durValue": @(r.duration.value), @"durTimescale": @(r.duration.timescale)};
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", e.name, e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"no result"};
+}
+
+NSDictionary *SpliceKit_handleListClipMarkers(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    id seq = SpliceKit_resolveHandle(handle);
+    if (!seq) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id col = seq;
+            if ([seq respondsToSelector:@selector(primaryObject)]) {
+                id po = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(primaryObject));
+                if (po) col = po;
+            }
+            if (![col respondsToSelector:@selector(anchoredItems)]) {
+                result = @{@"error": @"no anchoredItems"};
+                return;
+            }
+            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(col, @selector(anchoredItems));
+            NSMutableArray *out = [NSMutableArray array];
+            for (id m in items) {
+                NSString *cls = NSStringFromClass([m class]);
+                if (![cls containsString:@"Keyword"]) continue;
+                NSString *name = nil;
+                if ([m respondsToSelector:@selector(displayName)]) {
+                    name = ((id (*)(id, SEL))objc_msgSend)(m, @selector(displayName));
+                }
+                double st = 0, du = 0;
+                if ([m respondsToSelector:@selector(unclippedRange)]) {
+                    SpliceKit_CMTimeRange r = ((SpliceKit_CMTimeRange (*)(id, SEL))objc_msgSend)(m, @selector(unclippedRange));
+                    st = (double)r.start.value / (double)r.start.timescale;
+                    du = (double)r.duration.value / (double)r.duration.timescale;
+                }
+                double pst = 0, pdu = 0;
+                if ([m respondsToSelector:@selector(visibleClippedRangeInParentSpace)]) {
+                    SpliceKit_CMTimeRange r = ((SpliceKit_CMTimeRange (*)(id, SEL))objc_msgSend)(m, @selector(visibleClippedRangeInParentSpace));
+                    pst = (double)r.start.value / (double)r.start.timescale;
+                    pdu = (double)r.duration.value / (double)r.duration.timescale;
+                }
+                NSString *notes = nil;
+                NSDictionary *meta = nil;
+                @try { meta = [m valueForKey:@"metadata"]; } @catch (__unused NSException *e) {}
+                if ([meta isKindOfClass:[NSDictionary class]]) {
+                    id n = meta[@"notes"];
+                    if ([n isKindOfClass:[NSString class]]) notes = n;
+                }
+                [out addObject:@{@"name": name ?: @"", @"start": @(st), @"duration": @(du),
+                                 @"parentStart": @(pst), @"parentDuration": @(pdu),
+                                 @"notes": notes ?: @"",
+                                 @"handle": SpliceKit_storeHandle ? SpliceKit_storeHandle(m) : @""}];
+            }
+            result = @{@"status": @"ok", @"markers": out};
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", e.name, e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"no result"};
+}
+
+NSDictionary *SpliceKit_handleSetMarkerNotes(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    id marker = SpliceKit_resolveHandle(handle);
+    if (!marker) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    NSString *text = params[@"text"] ?: @"";
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            if ([marker respondsToSelector:@selector(mdSetValue:forKey:)]) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(marker, @selector(mdSetValue:forKey:), text, @"notes");
+                result = @{@"status": @"ok"};
+            } else {
+                result = @{@"error": @"marker does not respond to mdSetValue:forKey:"};
+            }
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", e.name, e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"no result"};
+}
+
+NSDictionary *SpliceKit_handleSetClipRange(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    id seq = SpliceKit_resolveHandle(handle);
+    if (!seq) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    double startSec = [params[@"start"] doubleValue];
+    double durSec = [params[@"duration"] doubleValue];
+    int timescale = params[@"timescale"] ? [params[@"timescale"] intValue] : 24000;
+    if (durSec <= 0) return @{@"error": @"duration must be > 0"};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            id col = seq;
+            if ([seq respondsToSelector:@selector(primaryObject)]) {
+                id po = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(primaryObject));
+                if (po) col = po;
+            }
+            if (![col respondsToSelector:@selector(setClippedRange:)]) {
+                result = @{@"error": @"object does not respond to setClippedRange:"};
+                return;
+            }
+            SpliceKit_CMTimeRange r;
+            r.start = SpliceKit_makeCMTime(startSec, timescale);
+            r.duration = SpliceKit_makeCMTime(durSec, timescale);
+            ((void (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(col, @selector(setClippedRange:), r);
+            result = @{@"status": @"ok", @"start": @(startSec), @"duration": @(durSec),
+                       @"collection": NSStringFromClass([col class])};
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", e.name, e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"no result"};
+}
+
+NSDictionary *SpliceKit_handleAddClipKeyword(NSDictionary *params) {
+    NSString *handle = params[@"handle"];
+    id seq = SpliceKit_resolveHandle(handle);
+    if (!seq) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    NSString *keyword = params[@"keyword"];
+    if (!keyword) return @{@"error": @"keyword required"};
+    double startSec = params[@"start"] ? [params[@"start"] doubleValue] : 0.0;
+    double durSec = [params[@"duration"] doubleValue];
+    int timescale = params[@"timescale"] ? [params[@"timescale"] intValue] : 24000;
+    if (durSec <= 0) return @{@"error": @"duration must be > 0"};
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{
+        @try {
+            SEL sel = @selector(actionAddKeywordsWithNames:forRange:animationHint:error:);
+            if (![(id)seq respondsToSelector:sel]) {
+                result = @{@"error": @"object does not respond to actionAddKeywordsWithNames:forRange:animationHint:error:"};
+                return;
+            }
+            SpliceKit_CMTimeRange r;
+            r.start = SpliceKit_makeCMTime(startSec, timescale);
+            r.duration = SpliceKit_makeCMTime(durSec, timescale);
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, id, SpliceKit_CMTimeRange, id, NSError **))objc_msgSend)(
+                seq, sel, @[keyword], r, nil, &err);
+            if (!ok) {
+                result = @{@"error": err.localizedDescription ?: @"keyword add failed"};
+            } else {
+                result = @{@"status": @"ok", @"keyword": keyword};
+            }
+        } @catch (NSException *e) {
+            result = @{@"error": [NSString stringWithFormat:@"Exception: %@ - %@", e.name, e.reason]};
+        }
+    });
+    return result ?: @{@"error": @"no result"};
+}
+
 #pragma mark - FCPXML Pasteboard Import (bypasses library dialog)
 //
 // This is the "good" import path. FCP internally uses FFXMLTranslationTask to
@@ -28341,7 +28533,17 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         result = SpliceKit_handleGetClipEffects(params);
     }
     // transcript.* namespace
-    else if ([method isEqualToString:@"transcript.open"]) {
+    else if ([method isEqualToString:@"library.setClipRange"]) {
+        result = SpliceKit_handleSetClipRange(params);
+    } else if ([method isEqualToString:@"library.addClipKeyword"]) {
+        result = SpliceKit_handleAddClipKeyword(params);
+    } else if ([method isEqualToString:@"library.getClipRange"]) {
+        result = SpliceKit_handleGetClipRange(params);
+    } else if ([method isEqualToString:@"library.listClipMarkers"]) {
+        result = SpliceKit_handleListClipMarkers(params);
+    } else if ([method isEqualToString:@"library.setMarkerNotes"]) {
+        result = SpliceKit_handleSetMarkerNotes(params);
+    } else if ([method isEqualToString:@"transcript.open"]) {
         result = SpliceKit_handleTranscriptOpen(params);
     } else if ([method isEqualToString:@"transcript.close"]) {
         result = SpliceKit_handleTranscriptClose(params);
@@ -28853,8 +29055,15 @@ static void SpliceKit_handleClient(int clientFd) {
     char firstMethod[128] = {0};
     char lastMethod[128] = {0};
 
-    char buffer[65536];
-    while (fgets(buffer, sizeof(buffer), stream)) {
+    // Large request support: FCPXML imports can exceed 64 KB. fgets on a heap
+    // buffer keeps the stack small while allowing multi-megabyte request lines.
+    const size_t requestBufferSize = 16 * 1024 * 1024;
+    char *buffer = malloc(requestBufferSize);
+    if (!buffer) {
+        fclose(stream);
+        return;
+    }
+    while (fgets(buffer, (int)requestBufferSize, stream)) {
         @autoreleasepool {
             NSData *data = [NSData dataWithBytes:buffer length:strlen(buffer)];
             NSError *jsonError = nil;
@@ -28936,6 +29145,7 @@ static void SpliceKit_handleClient(int clientFd) {
     SpliceKit_asyncCleanupFd(clientFd);
     SpliceKit_drainWriteQueueForClientFd(clientFd);
     SpliceKit_releaseWriteQueueForClientFd(clientFd);
+    free(buffer);
     fclose(stream);
 }
 
