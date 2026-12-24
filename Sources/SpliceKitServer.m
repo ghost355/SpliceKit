@@ -20695,6 +20695,18 @@ NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
                 return;
             }
 
+            // FCP's exporter un-hides a dormant empty PEWindow (blank "Final Cut Pro"
+            // window whose contentView has no subviews) as a side effect of
+            // exportToFile:withOptions:. Close it so no stray blank window is left.
+            for (NSWindow *w in [[NSApp windows] copy]) {
+                if (![NSStringFromClass([w class]) containsString:@"PEWindow"]) continue;
+                if (!w.isVisible) continue;
+                NSView *content = w.contentView;
+                if (!content || content.subviews.count > 0) continue;
+                SpliceKit_log(@"[Export] Closing empty PEWindow %@", w);
+                [w close];
+            }
+
             // Verify the file was written
             NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputPath error:nil];
             unsigned long long fileSize = [attrs[NSFileSize] unsignedLongLongValue];

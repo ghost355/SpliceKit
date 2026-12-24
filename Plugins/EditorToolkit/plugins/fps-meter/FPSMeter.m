@@ -163,8 +163,20 @@ static void hHealth(id self, SEL _cmd, float h, float d) {
 @end
 
 #pragma mark - wiring the indicator to the right viewer
+static BOOL FMIsInfoText(NSString *s) {
+    if (!s.length) return NO;
+    if ([s rangeOfString:@" fps"].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"HD"].location != NSNotFound || [s rangeOfString:@"SD"].location != NSNotFound ||
+        [s rangeOfString:@"4K"].location != NSNotFound) return YES;
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:@"\\b\\d{3,4}[ip]\\b" options:0 error:nil];
+    });
+    return re && [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)] != nil;
+}
 static NSTextField *FindInfoLabel(NSView *v) {
-    if ([v isKindOfClass:[NSTextField class]] && !v.hidden && [((NSTextField *)v).stringValue rangeOfString:@" fps"].location != NSNotFound && [v.superview isKindOfClass:[NSStackView class]]) return (NSTextField *)v;
+    if ([v isKindOfClass:[NSTextField class]] && !v.hidden && FMIsInfoText(((NSTextField *)v).stringValue) && [v.superview isKindOfClass:[NSStackView class]]) return (NSTextField *)v;
     for (NSView *s in v.subviews) { NSTextField *r = FindInfoLabel(s); if (r) return r; }
     return nil;
 }

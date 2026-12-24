@@ -448,7 +448,7 @@ static const CGFloat kRBXStripWA = 72, kRBXGapA = 3, kRBXBarHA = 18, kRBXFixedA 
 static BOOL gRBXVert; static int gRBXTier; static CGFloat gRBXVSy, gRBXVH; static double gRBXMixHOverride;      // gRBXMixHOverride: bridge test override of the mixer height (0 = FCP's rule)
 static NSString *const kRBXVertKey = @"RBMixerVertical";
 static BOOL rbx_vertWanted(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:kRBXVertKey]; }
-static __weak NSView *gVPcv; static NSRect gVFull, gVApplied; static NSSize gVParentSz; static BOOL gVBusy; static id gVObs1, gVObs2; static __weak id gVModule;
+static __weak NSView *gVPcv; static NSRect gVFull, gVApplied; static NSSize gVParentSz; static BOOL gVBusy; static id gVObs1, gVObs2; static __weak id gVModule; static BOOL gVNoPlayerProp;
 static double rbx_vThick(NSView *pcv); static void rbx_vApply(void);
 // v652: Final Cut's own Scopes limits (PEPlayerContainerModule splitView:constrainMin/Max…, measured 2026-12-06): picture >= 200 px, Scopes pane >= 50 - divider = 48 px.
 // The mixer uses the same: >= 48 px; the viewer above it keeps 200 px, plus 50 px when Scopes are open in it too.
@@ -1959,6 +1959,7 @@ static NSView *rbx_findPCV(void) {      // the main viewer: the largest visible 
 }
 static double rbx_vProp(NSView *pcv) {      // FCP's proportion for the lower pane (scopes) in vertical layout; > 1 or missing = 0.5
     double p = 0.5;
+    if (gVNoPlayerProp) { double d = [[NSUserDefaults standardUserDefaults] doubleForKey:kRBXVPropKey]; return (isfinite(d) && d > 0.02 && d < 0.98) ? d : 0.5; }
     @try { id mod = [pcv valueForKey:@"playerContainerModule"]; gVModule = mod; id d = [mod valueForKey:@"splitterPositions"];
         id n = [d isKindOfClass:[NSDictionary class]] ? d[@"PEDisplayAreaModeCanvasWithScopes"] : nil; if ([n respondsToSelector:@selector(doubleValue)]) { double v = [n doubleValue]; if (v > 0 && v <= 1) p = v; } } @catch (id e) {}
     return p;
@@ -2170,7 +2171,7 @@ static void rbx_beforeHide(void) { if (gRBXMixView) [(RBMixerView *)gRBXMixView 
 - (void)vertTeardown:(BOOL)restore {
     rbx_vUnobserve(); NSView *pcv = gVPcv;
     if (restore && pcv.window && !NSIsEmptyRect(gVFull) && NSEqualRects(pcv.frame, gVApplied)) { gVBusy = YES; pcv.frame = gVFull; gVBusy = NO; }
-    gVPcv = nil; gVApplied = NSZeroRect; gVFull = NSZeroRect; gRBXVert = NO; gRBXTier = 0; _vertHost = NO;
+    gVPcv = nil; gVApplied = NSZeroRect; gVFull = NSZeroRect; gRBXVert = NO; gRBXTier = 0; _vertHost = NO; gVNoPlayerProp = NO;
     if (restore) { @try { id m = gVModule; if ([m respondsToSelector:SEL_("layoutPlayers")]) ((void(*)(id,SEL))objc_msgSend)(m, SEL_("layoutPlayers")); } @catch (id e) { rb_log(@"vertical: layoutPlayers exception %@", e); } [pcv setNeedsLayout:YES]; }
 }
 - (BOOL)vertOpen {
@@ -2178,7 +2179,7 @@ static void rbx_beforeHide(void) { if (gRBXMixView) [(RBMixerView *)gRBXMixView 
     NSView *pcv = rbx_findPCV(); if (!pcv || !pcv.superview) { rb_log(@"vertical: no PEPlayerContainerView found -> beside the viewer instead"); return NO; }
     RBMixerView *x = [self ensureMixer]; [x removeFromSuperview];
     gRBXVert = YES; gRBXTier = 0; x.autoresizingMask = NSViewNotSizable; x.frame = NSMakeRect(0, 0, MAX(100, pcv.frame.size.width), 300);
-    gVPcv = pcv; gVFull = pcv.frame; gVApplied = NSZeroRect; gVParentSz = pcv.superview.frame.size;
+    gVPcv = pcv; gVFull = pcv.frame; gVApplied = NSZeroRect; gVParentSz = pcv.superview.frame.size; gVNoPlayerProp = NO;
     [pcv.superview addSubview:x positioned:NSWindowAbove relativeTo:nil];
     pcv.postsFrameChangedNotifications = YES; pcv.superview.postsFrameChangedNotifications = YES;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -2193,10 +2194,28 @@ static void rbx_beforeHide(void) { if (gRBXMixView) [(RBMixerView *)gRBXMixView 
     [_mv closePopovers]; [_mv removeFromSuperview]; [self vertTeardown:YES]; _mv = nil; _paneMod = nil; _mode = NO; if (forget) _wanted = NO;
     [self syncAllButtons]; rb_log(@"vertical: closed (forget=%d)", forget); rbl2_requestCheck();
 }
+- (BOOL)browserBottomOpen {
+    if (_vertHost) return YES;
+    id bmod = ((id(*)(id,SEL,id))objc_msgSend)(NSClassFromString(@"LKViewModule"), SEL_("installedModuleWithIdentifier:"), @"PEMediaEventOrganizerContainerModule");
+    NSView *bv = bmod ? ((id(*)(id,SEL))objc_msgSend)(bmod, SEL_("view")) : nil;
+    NSView *par = bv.superview;
+    if (!bv || !par || !bv.window) return NO;
+    RBMixerView *x = [self ensureMixer]; [x removeFromSuperview];
+    gVPcv = bv; gVFull = bv.frame; gVApplied = NSZeroRect; gVParentSz = par.frame.size; gRBXVert = NO; gVModule = nil; gVNoPlayerProp = YES;
+    [par addSubview:x positioned:NSWindowAbove relativeTo:bv];
+    bv.postsFrameChangedNotifications = YES; par.postsFrameChangedNotifications = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    gVObs1 = [nc addObserverForName:NSViewFrameDidChangeNotification object:bv queue:nil usingBlock:^(NSNotification *n) { if (gEnabled) rbx_vApply(); }];
+    gVObs2 = [nc addObserverForName:NSViewFrameDidChangeNotification object:par queue:nil usingBlock:^(NSNotification *n) { if (gEnabled) rbx_vApply(); }];
+    _vertHost = YES; _mode = YES; _wanted = YES;
+    rbx_vApply(); [x layoutAll]; [x reload]; [self syncAllButtons];
+    rb_log(@"pane: under browser (browser %@, mixer %@)", NSStringFromRect(bv.frame), NSStringFromRect(x.frame));
+    rbl2_requestCheck(); return YES;
+}
 - (void)paneOpen {
     if (gRBXQuitting) return;
     if (_vertHost || rbx_vertWanted()) { if ([self vertOpen]) return; }      // v650: under the viewer; any failure falls back to the pane beside it      // v615: the 0.5 s poll reopened it right after the quit guard closed it, before FCP saved the layout
-    id deck = rbx_deckModule(); if (!deck) { rb_log(@"pane: no deck"); return; }
+    id deck = rbx_deckModule(); if (!deck) { if ([self browserBottomOpen]) return; rb_log(@"pane: no deck"); return; }
     RBMixerView *x = [self ensureMixer];
     if (_paneMod && [(NSArray *)msg0(deck, "submodules") containsObject:_paneMod]) { _mode = YES; return; }
     _paneMod = nil;

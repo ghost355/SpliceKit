@@ -796,20 +796,30 @@ static BOOL OV_findTimelineViews(NSView *view,
     return NO;
 }
 
-static void OV_repositionPanel(void) {
-    if (!sOverviewPanel || !sOverviewBarInstalled) return;
-    NSWindow *parent = nil;
+// The first PE-classed window can be a hidden empty placeholder; pick the
+// window actually hosting FFProTimelineView instead.
+static NSWindow *OV_findTimelineHostWindow(NSClipView **clipViewOut, NSView **scrollViewOut) {
     for (NSWindow *w in [NSApp windows]) {
-        if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-            parent = w;
-            break;
+        if (![NSStringFromClass([w class]) containsString:@"PEWindow"]) continue;
+        NSView *content = w.contentView;
+        if (!content) continue;
+        NSClipView *clip = nil;
+        NSView *scroll = nil;
+        if (OV_findTimelineViews(content, 0, NULL, &clip, &scroll) && clip) {
+            if (clipViewOut) *clipViewOut = clip;
+            if (scrollViewOut) *scrollViewOut = scroll;
+            return w;
         }
     }
-    if (!parent) return;
+    return nil;
+}
+
+static void OV_repositionPanel(void) {
+    if (!sOverviewPanel || !sOverviewBarInstalled) return;
     NSClipView *clip = nil;
     NSView *scroll = nil;
-    OV_findTimelineViews(parent.contentView, 0, NULL, &clip, &scroll);
-    if (!clip) return;
+    NSWindow *parent = OV_findTimelineHostWindow(&clip, &scroll);
+    if (!parent || !clip) return;
     // Use the scroll view's wrapper (the NSView the split view sizes to) for
     // X/width — the LKScrollView is 3px wider than its allotted area.
     NSView *widthRef = (scroll && scroll.superview) ? scroll.superview : (NSView *)clip;
@@ -846,13 +856,9 @@ void SpliceKit_installTimelineOverviewBar(void) {
     if (sOverviewBarInstalled) return;
 
     SpliceKit_executeOnMainThread(^{
-        NSWindow *parent = nil;
-        for (NSWindow *w in [NSApp windows]) {
-            if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-                parent = w;
-                break;
-            }
-        }
+        NSClipView *clipView = nil;
+        NSView *scrollView = nil;
+        NSWindow *parent = OV_findTimelineHostWindow(&clipView, &scrollView);
         if (!parent) {
             // PEWindow may not exist yet during app-launch auto-install.
             // Retry for ~15 seconds before giving up.
@@ -873,8 +879,6 @@ void SpliceKit_installTimelineOverviewBar(void) {
         sOverviewInstallRetries = 0;
 
         NSView *timelineView = nil;
-        NSClipView *clipView = nil;
-        NSView *scrollView = nil;
         OV_findTimelineViews(parent.contentView, 0, &timelineView, &clipView, &scrollView);
         if (!timelineView || !scrollView) {
             SpliceKit_log(@"[Overview] FFProTimelineView not found — cannot install");

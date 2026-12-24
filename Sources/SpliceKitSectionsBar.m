@@ -1190,26 +1190,30 @@ static BOOL SpliceKit_findTimelineContextInView(NSView *view,
     return NO;
 }
 
+static NSWindow *SpliceKit_findTimelineHostWindow(NSView **timelineViewOut, NSClipView **clipViewOut, NSView **scrollViewOut) {
+    for (NSWindow *w in [NSApp windows]) {
+        if (![NSStringFromClass([w class]) containsString:@"PEWindow"]) continue;
+        NSView *content = w.contentView;
+        if (!content) continue;
+        NSView *timeline = nil;
+        NSClipView *clip = nil;
+        NSView *scroll = nil;
+        if (SpliceKit_findTimelineContextInView(content, 0, &timeline, &clip, &scroll) && timeline && scroll) {
+            if (timelineViewOut) *timelineViewOut = timeline;
+            if (clipViewOut) *clipViewOut = clip;
+            if (scrollViewOut) *scrollViewOut = scroll;
+            return w;
+        }
+    }
+    return nil;
+}
+
 static void SpliceKit_updateSectionsPanelPosition(void) {
     if (!sSectionsPanel || !sSectionsBarInstalled) return;
 
-    NSWindow *parentWindow = nil;
-    for (NSWindow *w in [NSApp windows]) {
-        if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-            parentWindow = w;
-            break;
-        }
-    }
-    if (!parentWindow) return;
-
-    // Find the scroll view containing the timeline
     NSView *scrollView = nil;
-    SpliceKit_findTimelineContextInView(parentWindow.contentView,
-                                        0,
-                                        NULL,
-                                        NULL,
-                                        &scrollView);
-    if (!scrollView) return;
+    NSWindow *parentWindow = SpliceKit_findTimelineHostWindow(NULL, NULL, &scrollView);
+    if (!parentWindow || !scrollView) return;
 
     // Position the panel at the top of the scroll view in screen coordinates
     NSRect scrollScreenFrame = [scrollView convertRect:scrollView.bounds toView:nil];
@@ -1228,27 +1232,14 @@ static void SpliceKit_installSectionsBar(void) {
     if (sSectionsBarInstalled) return;
 
     SpliceKit_executeOnMainThread(^{
-        NSWindow *parentWindow = nil;
-        for (NSWindow *w in [NSApp windows]) {
-            if ([NSStringFromClass([w class]) containsString:@"PEWindow"]) {
-                parentWindow = w;
-                break;
-            }
-        }
+        NSView *timelineView = nil;
+        NSClipView *clipView = nil;
+        NSView *scrollView = nil;
+        NSWindow *parentWindow = SpliceKit_findTimelineHostWindow(&timelineView, &clipView, &scrollView);
         if (!parentWindow) {
             SpliceKit_log(@"[Sections] PEWindow not found");
             return;
         }
-
-        // Find FFProTimelineView
-        NSView *timelineView = nil;
-        NSClipView *clipView = nil;
-        NSView *scrollView = nil;
-        SpliceKit_findTimelineContextInView(parentWindow.contentView,
-                                            0,
-                                            &timelineView,
-                                            &clipView,
-                                            &scrollView);
 
         if (!timelineView || !scrollView) {
             SpliceKit_log(@"[Sections] FFProTimelineView not found");

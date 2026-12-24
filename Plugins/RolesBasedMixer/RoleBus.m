@@ -270,6 +270,19 @@ static NSArray *scanBusClips(id root) {
         [parents addObjectsFromArray:[items copy]];
         for (id p in parents) {
             id anch = [msg0(p, "anchoredItems") copy];
+            // FCP 13 leaves anchoredItems nil on valid objects that never materialised the
+            // set (project root, gap components with no anchored items). Fall back to the
+            // connected-items collection: only a readable, empty collection means "none".
+            // A fake/partially loaded object without that API still blocks the read below.
+            if (!anch) {
+                id coll = msg0(p, "anchoredItemsCollection");
+                SEL countSel = SEL_("count");
+                if (coll && [coll respondsToSelector:countSel] &&
+                    [coll respondsToSelector:SEL_("countByEnumeratingWithState:objects:count:")]) {
+                    if (((NSUInteger (*)(id, SEL))objc_msgSend)(coll, countSel) == 0) anch = @[];
+                    else anch = [msg0(coll, "allObjects") copy];
+                }
+            }
             if (![anch isKindOfClass:NSArray.class] && ![anch isKindOfClass:NSSet.class] &&
                 ![anch isKindOfClass:NSOrderedSet.class]) return nil;
             for (id a in anch) {
