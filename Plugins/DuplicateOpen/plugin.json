@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.duplicate-open",
+  "name": "Open Duplicate Project",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "When a project is duplicated from the browser (Edit > Duplicate, Cmd-D), open the new duplicate project in the timeline automatically. Toggle in Splices menu.",
+  "entry": {
+    "native": "DuplicateOpen.dylib"
+  }
+}
