@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.export-aaf",
+  "name": "Export AAF",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Export active timeline audio for any DAW: dry source WAVs with handles rendered from original media (48 kHz / 24-bit), tracks by role with overlaps spread, packaged as AAF (pyaaf2).",
+  "entry": {
+    "native": "ExportAAF.dylib"
+  }
+}

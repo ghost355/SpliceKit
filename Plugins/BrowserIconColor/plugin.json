@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.browser-icon-color",
+  "name": "Browser Icon Color",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Right-click a clip in the Browser list view (Icon Color) to tint only its type icon; palette is fixed and saved per clip.",
+  "entry": {
+    "native": "BrowserIconColor.dylib"
+  }
+}
