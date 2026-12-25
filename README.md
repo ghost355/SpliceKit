@@ -19,8 +19,9 @@
 
 > **This is a personal fork** of upstream `elliotttate/SpliceKit`. It tracks
 > upstream and adds an FCP 13 injection route that keeps Apple's signature
-> intact, a few build/logging/patcher fixes, a `keywords.add` RPC, and two native
-> plugins (waveform height for audio clips, Sections “Set Duration…”).
+> intact, build/logging/patcher fixes, a `keywords.add` RPC, and a set of native
+> plugins: Export AAF, Archive / Consolidate, Browser Icon Color, Open Duplicate
+> Project, waveform height + mirrored waveform, and Sections “Set Duration…”.
 > See **[FORK.md](FORK.md)** for the complete list of differences.
 
 ---

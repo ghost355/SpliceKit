@@ -111,17 +111,51 @@ FCP 13.
 
 ## 9. Native SpliceKit plugins
 
-Two self-contained native plugins built on the SpliceKit plugin API
-(`SpliceKitPlugin_init`), living under `Plugins/`:
+Self-contained native plugins built on the SpliceKit plugin API
+(`SpliceKitPlugin_init`), living under `Plugins/`. Each has its own `README.md`
+and `install.sh`.
 
-- **`Plugins/WaveformAudioHeight`** — audio-only timeline clips draw their
-  waveform at a chosen fraction of the clip height (menu:
-  `Splices ▸ Audio Waveform`, 60–95 %), plus a contrast boost for the
-  *reference waveform* colour. Clips containing video are untouched.
+- **`Plugins/WaveformAudioHeight`** — `Splices ▸ Audio Waveform`: audio-only
+  timeline clips draw their waveform at a chosen fraction of the clip height
+  (45–95 %, default 90 %), with optional high-contrast reference waveform and a
+  **Mirrored Waveform (up/down)** option (default ON) that draws the usual
+  double-sided waveform centred in the clip; clips containing video are
+  untouched.
 - **`Plugins/SectionsSetDuration`** — adds **Set Duration…** to the Sections bar
   context menu, accepting a duration as timeline timecode (`HH:MM:SS:FF`, fps
   from the active sequence) instead of dragging the section edge. Following
   sections are shifted so the bar stays contiguous.
+- **`Plugins/ExportAAF`** — `Splices ▸ Export AAF…` exports the active
+  timeline's audio as an AAF for any DAW: dry clips rendered from original media
+  to WAV 48 kHz / 24-bit with handles (15 frames default, clamped to source
+  edges), one track per role (`Dialogue`, `VO`, `Effects`, `MIX`; overlaps onto
+  `Dialogue 2`, …), mono/stereo as in source, empty/silent clips skipped
+  (below −80 dBFS, handles ignored), video-embedded audio included; audio can be
+  embedded in the AAF (RIFF WAV essence, single file) or linked as a sibling
+  `<name> Audio/` folder; strict importer layout (AAF 1.1, per-channel mono WAVs,
+  `WAVEDescriptor`). Also exports a batch of projects selected in the browser
+  into one chosen folder (`exportaaf.selected` / `exportaaf.batch` RPC).
+- **`Plugins/ArchiveConsolidate`** — `Splices ▸ Archive / Consolidate…` builds
+  `<parent>/<project>/<project>.fcpxml` + `Media/`: normal video/audio clips
+  transcoded with handles (default 25 frames) to ProRes 422 Proxy / 422 / 422 HQ
+  or H.264 (CRF 18), audio AAC 320 kbps or PCM 24-bit; alpha sources, stills,
+  Titles/GFX and files under `GFX/Graphics/Titles` copied whole; transitions add
+  `transition duration / 2` extra on the adjacent side plus the configured
+  handles; effects, roles, retimes (`timeMap` ranges re-based) and nested spines
+  are kept in the rewritten FCPXML. Batch from browser-selected projects is also
+  supported via `archive.run` RPC.
+- **`Plugins/BrowserIconColor`** — right-click a clip in the Browser **list
+  view** → **Icon Color** to tint only its clip-type icon with a fixed palette
+  (Red, Orange, Yellow, Green, Teal, Blue, Purple, Pink, Gray) or Default;
+  colors are stored per clip by a stable object UUID (survives FCP restart and
+  browser reloads), multi-selection applies the color to all selected rows;
+  master toggle `Splices ▸ Browser Icon Color` (saved in `settings.json`).
+- **`Plugins/DuplicateOpen`** — `Splices ▸ Open Duplicate Project on Cmd-D`
+  (default ON): when a project is duplicated from the browser (`Edit ▸
+  Duplicate`, `Cmd-D`), the new duplicate project is opened in the timeline
+  automatically (hooks `+[FFLibraryTask prepareMove:to:options:copy:isSnapshot:moveLibrary:error:]`,
+  waits for the new project, calls `-[PEEditorContainerModule loadEditorForSequence:]`;
+  clip/title duplicates are unaffected).
 
 SpliceKit loads native plugins from
 `~/Library/Application Support/SpliceKit/plugins/` (inside the FCP sandbox
