@@ -281,7 +281,7 @@ typedef struct {
     double sourceIn;
 } EARangeSecs;
 
-static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio) {
+static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     NSMutableArray *clips = [NSMutableArray array];
     NSMutableArray *warnings = [NSMutableArray array];
@@ -296,12 +296,9 @@ static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath,
     };
 
     @try {
-        id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
-        id tl = getTL ? getTL() : nil;
-        id seq = tl ? EAMsg(tl, "sequence") : nil;
         id root = seq ? EAMsg(seq, "primaryObject") : nil;
         if (!seq || !root) {
-            out[@"error"] = @"No active timeline in Final Cut Pro.";
+            out[@"error"] = @"No timeline sequence in Final Cut Pro.";
             return out;
         }
         NSString *seqName = EAStrTrunc(EAMsg(seq, "displayName"), 200);
@@ -478,7 +475,7 @@ static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath,
             warn([NSString stringWithFormat:@"Video transitions/layers are not exported (skipped %lu).", (unsigned long)transitionCount]);
         }
         if (!clips.count) {
-            out[@"error"] = @"No audio clips found on the active timeline.";
+            out[@"error"] = @"No audio clips found in the timeline.";
         }
 
         out[@"fps"] = EARound(fps) ?: @25;
@@ -496,6 +493,104 @@ static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath,
         out[@"error"] = [NSString stringWithFormat:@"Manifest build error: %@", EAStrTrunc(e, 200) ?: @"exception"];
     }
     return out;
+}
+
+static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio) {
+    id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
+    id tl = getTL ? getTL() : nil;
+    id seq = tl ? EAMsg(tl, "sequence") : nil;
+    if (!seq) return @{@"error": @"No active timeline in Final Cut Pro."};
+    return EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio);
+}
+
+#pragma mark - Browser project selection
+
+// Browser list/filmstrip selection returns a project proxy (FFAnchoredSequence
+// with an FFAnchoredClip primary object) — not the project's loaded timeline.
+// The real sequence with content is available from
+// FFLibrary.allSequenceRecords (FFSequenceRecord.sequence); match by name and
+// library. Batch export therefore resolves each selected project to that record.
+static id EASequenceForProjectProxy(id proxy) {
+    if (!proxy) return nil;
+    @try {
+        NSString *name = EAStrTrunc(EAMsg(proxy, "displayName"), 200);
+        if (!name.length) return nil;
+        id proxyLib = EAMsg(proxy, "library");
+        Class libDoc = objc_getClass("FFLibraryDocument");
+        if (!libDoc) return nil;
+        SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
+        if (![(id)libDoc respondsToSelector:copySel]) return nil;
+        id libs = ((id (*)(id, SEL))objc_msgSend)((id)libDoc, copySel);
+        NSArray *libArr = EAObjectArray(libs) ?: @[];
+        id fallback = nil;
+        for (id lib in libArr) {
+            NSArray *records = EAObjectArray(EAMsg(lib, "allSequenceRecords")) ?: @[];
+            for (id rec in records) {
+                NSString *recName = EAStrTrunc(EAMsg(rec, "displayName"), 200);
+                if (!recName.length || ![recName isEqualToString:name]) continue;
+                id seq = EAMsg(rec, "sequence");
+                if (!seq) continue;
+                id seqLib = EAMsg(seq, "library");
+                if (proxyLib && seqLib && seqLib != proxyLib) continue;
+                id primary = EAMsg(seq, "primaryObject");
+                NSString *pc = primary ? NSStringFromClass([primary class]) : @"";
+                if ([pc containsString:@"Collection"]) return seq;
+                if (!fallback) fallback = seq;
+            }
+        }
+        return fallback;
+    } @catch (id e) {
+        EALog(@"resolve project sequence exception: %@", EAStrTrunc(e, 200) ?: @"");
+        return nil;
+    }
+}
+
+// Projects selected in the browser. FCP exposes the multi-selection through
+// FFOrganizerFilmstripModule.selectedItems: an array of FigTimeRangeAndObject
+// whose .object is the selected project's FFAnchoredSequence proxy. Clips and
+// other item types are ignored — batch export works with projects only.
+// Each returned dictionary: name, identifier, sequence (resolved actual
+// sequence) or error if it could not be resolved.
+static NSArray *EABrowserSelectedProjects(void) {
+    NSMutableArray *projects = [NSMutableArray array];
+    @try {
+        id app = [NSApplication sharedApplication];
+        id delegate = EAMsg(app, "delegate");
+        id container = EAMsg(delegate, "mediaEventOrganizerContainer");
+        id organizer = EAMsg(container, "activeOrganizerModule");
+        id filmstrip = EAMsg(organizer, "filmstripModule");
+        if (!filmstrip) {
+            id bc = EAMsg(delegate, "mediaBrowserContainerModule");
+            if (bc) filmstrip = EAMsg(bc, "filmstripModule");
+        }
+        if (!filmstrip) filmstrip = EAMsg(organizer, "itemsModule");
+        NSArray *items = EAObjectArray(EAMsg(filmstrip, "selectedItems"));
+        NSMutableSet *seen = [NSMutableSet set];
+        for (id item in items ?: @[]) {
+            @try {
+                id obj = EAMsg(item, "object");
+                if (!obj) continue;
+                NSString *cn = NSStringFromClass([obj class]) ?: @"";
+                if (![cn containsString:@"FFAnchoredSequence"]) continue;
+                if (!EAMsg(obj, "project")) continue;
+                NSString *ident = EAStrTrunc(EAMsg(obj, "identifier"), 120) ?: @"";
+                NSString *name = EAStrTrunc(EAMsg(obj, "displayName"), 200) ?: @"Timeline";
+                NSString *key = ident.length ? ident : [NSString stringWithFormat:@"%p", obj];
+                if ([seen containsObject:key]) continue;
+                [seen addObject:key];
+                id realSeq = EASequenceForProjectProxy(obj);
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                d[@"name"] = name;
+                d[@"identifier"] = ident;
+                if (realSeq) d[@"sequence"] = realSeq;
+                else d[@"error"] = @"Could not resolve the project's timeline sequence";
+                [projects addObject:d];
+            } @catch (id e) {}
+        }
+    } @catch (id e) {
+        EALog(@"browser selection exception: %@", EAStrTrunc(e, 200) ?: @"");
+    }
+    return projects;
 }
 
 #pragma mark - Helper paths / process
@@ -584,20 +679,20 @@ static NSDictionary *EARunHelper(NSString *helper, NSString *python, NSString *m
     }
 }
 
-// Full export: manifest built on main, helper runs on current (non-main) thread.
-static NSDictionary *EAExportBlocking(NSString *aafPath, NSInteger handlesFrames, BOOL skipSilent, BOOL embedAudio) {
+static NSString *EASanitizeFileBase(NSString *raw) {
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/:*?\"<>|"];
+    NSString *n = [[(raw ?: @"Timeline") componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+    n = [n stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!n.length) n = @"Timeline";
+    return n;
+}
+
+// Writes manifest, runs helper, merges warnings. Must NOT run on main (blocks on NSTask).
+static NSDictionary *EARunManifestHelper(NSDictionary *manifest, NSString *aafPath) {
     NSString *helper = EAHelperPath();
     NSString *python = EAPythonPath();
     if (!helper.length) return @{@"error": @"export_aaf.py not found next to ExportAAF plugin."};
     if (!python.length) return @{@"error": @"python3 not found (Homebrew or system)."};
-
-    aafPath = EAMimeExtensionForPath(aafPath);
-    NSString *audioDir = EAAudioDirForAAF(aafPath);
-
-    __block NSDictionary *manifest = nil;
-    void (^build)(void) = ^{ manifest = EABuildManifest(handlesFrames, aafPath, audioDir, skipSilent, embedAudio); };
-    if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
-    if (manifest[@"error"]) return manifest;
 
     NSString *uid = NSUUID.UUID.UUIDString;
     NSString *tmp = NSTemporaryDirectory();
@@ -630,6 +725,103 @@ static NSDictionary *EAExportBlocking(NSString *aafPath, NSInteger handlesFrames
         res = merged;
     }
     return res;
+}
+
+// Full single export: manifest built on main, helper runs on current (non-main) thread.
+static NSDictionary *EAExportBlocking(NSString *aafPath, NSInteger handlesFrames, BOOL skipSilent, BOOL embedAudio) {
+    aafPath = EAMimeExtensionForPath(aafPath);
+    NSString *audioDir = EAAudioDirForAAF(aafPath);
+
+    __block NSDictionary *manifest = nil;
+    void (^build)(void) = ^{ manifest = EABuildManifest(handlesFrames, aafPath, audioDir, skipSilent, embedAudio); };
+    if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
+    if (manifest[@"error"]) return manifest;
+    return EARunManifestHelper(manifest, aafPath);
+}
+
+// Batch export of browser-selected projects into outputDir (one AAF per project).
+// Builds each manifest on the main thread, then runs the helper on the calling thread.
+// progress (optional) is called from the calling thread with a status line.
+static NSDictionary *EABatchExportBlocking(NSArray *projects, NSString *outputDir, NSInteger handlesFrames,
+                                          BOOL skipSilent, BOOL embedAudio, void (^progress)(NSString *)) {
+    if (!projects.count) return @{@"error": @"No projects selected in the browser."};
+    if (!outputDir.length) return @{@"error": @"Output folder is required."};
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:outputDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        return @{@"error": [NSString stringWithFormat:@"Cannot create output folder: %@", dirErr.localizedDescription ?: @""]};
+    }
+    NSMutableArray *files = [NSMutableArray array];
+    NSMutableArray *errors = [NSMutableArray array];
+    NSMutableSet *usedLower = [NSMutableSet set];
+    NSInteger total = (NSInteger)projects.count;
+    NSInteger index = 0;
+    for (NSDictionary *proj in projects) {
+        @autoreleasepool {
+            index++;
+            id seq = [proj isKindOfClass:[NSDictionary class]] ? proj[@"sequence"] : proj;
+            NSString *rawName = [proj isKindOfClass:[NSDictionary class]] ? (proj[@"name"] ?: @"Timeline") : (EAStrTrunc(EAMsg(seq, "displayName"), 200) ?: @"Timeline");
+            NSString *base = EASanitizeFileBase(rawName);
+            NSString *candidate = base;
+            NSInteger suffix = 2;
+            while (YES) {
+                NSString *lower = candidate.lowercaseString;
+                NSString *aafCandidate = [outputDir stringByAppendingPathComponent:[candidate stringByAppendingString:@".aaf"]];
+                NSString *audioCandidate = EAAudioDirForAAF(aafCandidate);
+                if (![usedLower containsObject:lower] && ![fm fileExistsAtPath:aafCandidate] && ![fm fileExistsAtPath:audioCandidate]) break;
+                candidate = [NSString stringWithFormat:@"%@ %ld", base, (long)suffix++];
+            }
+            [usedLower addObject:candidate.lowercaseString];
+            NSString *aafPath = EAMimeExtensionForPath([outputDir stringByAppendingPathComponent:candidate]);
+            NSString *audioDir = EAAudioDirForAAF(aafPath);
+            if (progress) progress([NSString stringWithFormat:@"Exporting %ld of %ld: %@", (long)index, (long)total, candidate]);
+
+            if (!seq) {
+                NSString *err = ([proj isKindOfClass:[NSDictionary class]] ? proj[@"error"] : nil) ?: @"project sequence unavailable";
+                [errors addObject:@{ @"name": rawName ?: candidate, @"file": aafPath,
+                                     @"error": [NSString stringWithFormat:@"%@", err] }];
+                continue;
+            }
+            __block NSDictionary *manifest = nil;
+            void (^build)(void) = ^{ manifest = EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio); };
+            if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
+            if (!manifest || manifest[@"error"]) {
+                NSString *err = manifest[@"error"] ?: @"manifest unavailable";
+                [errors addObject:@{ @"name": rawName ?: candidate, @"file": aafPath,
+                                     @"error": [NSString stringWithFormat:@"%@", err] }];
+                continue;
+            }
+            NSDictionary *res = EARunManifestHelper(manifest, aafPath);
+            if (!res || res[@"error"]) {
+                NSString *err = res[@"error"] ?: @"export failed";
+                [errors addObject:@{ @"name": rawName ?: candidate, @"file": aafPath,
+                                     @"error": [NSString stringWithFormat:@"%@", err] }];
+                continue;
+            }
+            NSMutableDictionary *f = [NSMutableDictionary dictionary];
+            f[@"name"] = rawName ?: candidate;
+            f[@"file"] = aafPath;
+            f[@"aaf_path"] = res[@"aaf_path"] ?: aafPath;
+            if (res[@"aaf_size_bytes"]) f[@"aaf_size_bytes"] = res[@"aaf_size_bytes"];
+            if (res[@"clip_count"]) f[@"clip_count"] = res[@"clip_count"];
+            if (res[@"skipped_silent"]) f[@"skipped_silent"] = res[@"skipped_silent"];
+            if ([res[@"tracks"] isKindOfClass:[NSArray class]]) f[@"track_count"] = @([(NSArray *)res[@"tracks"] count]);
+            if ([res[@"warnings"] isKindOfClass:[NSArray class]]) f[@"warning_count"] = @([(NSArray *)res[@"warnings"] count]);
+            [files addObject:f];
+        }
+    }
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    out[@"status"] = errors.count ? (files.count ? @"partial" : @"error") : @"ok";
+    out[@"output_dir"] = outputDir ?: @"";
+    out[@"total"] = @(total);
+    out[@"exported"] = @(files.count);
+    out[@"failed"] = @(errors.count);
+    out[@"files"] = files;
+    out[@"errors"] = errors;
+    out[@"handles_frames"] = @(handlesFrames);
+    out[@"skip_silent"] = @(skipSilent);
+    out[@"embed_audio"] = @(embedAudio);
+    return out;
 }
 
 #pragma mark - RPC registration
@@ -680,6 +872,42 @@ static void EARegisterRPC(void) {
                     return r ?: @{@"error": @"no result"};
                 } @catch (id e) { return @{@"error": EAStrTrunc(e, 200) ?: @"exception"}; }
             }, @{ @"description": @"Export active timeline audio as AAF (params: aaf_path or output_dir/filename; handles_frames)" });
+            reg(@"exportaaf.selected", ^NSDictionary *(NSDictionary *p) {
+                __block NSDictionary *out = nil;
+                void (^b)(void) = ^{
+                    @try {
+                        NSArray *projects = EABrowserSelectedProjects();
+                        NSMutableArray *list = [NSMutableArray array];
+                        for (NSDictionary *proj in projects) {
+                            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                            d[@"name"] = proj[@"name"] ?: @"";
+                            d[@"identifier"] = proj[@"identifier"] ?: @"";
+                            d[@"resolved"] = @(proj[@"sequence"] != nil);
+                            if (proj[@"error"]) d[@"error"] = proj[@"error"];
+                            [list addObject:d];
+                        }
+                        out = @{ @"count": @(list.count), @"projects": list };
+                    } @catch (id e) { out = @{@"error": EAStrTrunc(e, 200) ?: @"exception"}; }
+                };
+                if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+                return out ?: @{@"error": @"no result"};
+            }, @{ @"description": @"Debug: projects currently selected in the browser" });
+            reg(@"exportaaf.batch", ^NSDictionary *(NSDictionary *p) {
+                @try {
+                    if ([NSThread isMainThread]) return @{@"error": @"exportaaf.batch must not be called on the main thread"};
+                    NSString *outDir = p[@"output_dir"];
+                    if (![outDir isKindOfClass:[NSString class]] || !outDir.length) return @{@"error": @"output_dir required"};
+                    NSInteger handles = [p[@"handles_frames"] respondsToSelector:@selector(integerValue)] ? [p[@"handles_frames"] integerValue] : 15;
+                    BOOL skipSilent = p[@"skip_silent"] ? [p[@"skip_silent"] boolValue] : YES;
+                    BOOL embedAudio = p[@"embed_audio"] ? [p[@"embed_audio"] boolValue] : YES;
+                    __block NSArray *projects = nil;
+                    void (^sel)(void) = ^{ projects = EABrowserSelectedProjects(); };
+                    dispatch_sync(dispatch_get_main_queue(), sel);
+                    if (!projects.count) return @{@"error": @"No projects selected in the browser."};
+                    NSDictionary *r = EABatchExportBlocking(projects, outDir, handles, skipSilent, embedAudio, nil);
+                    return r ?: @{@"error": @"no result"};
+                } @catch (id e) { return @{@"error": EAStrTrunc(e, 200) ?: @"exception"}; }
+            }, @{ @"description": @"Batch export browser-selected projects to output_dir as AAFs" });
         });
     });
 }
@@ -690,7 +918,9 @@ static void EARegisterRPC(void) {
 + (instancetype)shared;
 - (void)menuAction:(id)sender;
 - (void)runInteractive;
+- (void)runBatchInteractive:(NSArray *)projects;
 - (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio;
+- (void)startBatchToDir:(NSString *)outputDir projects:(NSArray *)projects handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio;
 @end
 
 static NSPanel *gProgressPanel = nil;
@@ -769,6 +999,87 @@ static void EAShowResultAlert(NSDictionary *res, NSString *aafPath) {
     [alert runModal];
 }
 
+static void EAShowBatchResultAlert(NSDictionary *res, NSString *outputDir) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ EAShowBatchResultAlert(res, outputDir); }); return; }
+    NSAlert *alert = [[NSAlert alloc] init];
+    if (res[@"error"]) {
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = @"Export AAF failed";
+        alert.informativeText = [NSString stringWithFormat:@"%@", res[@"error"]];
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+    NSInteger failed = [res[@"failed"] integerValue];
+    NSInteger exported = [res[@"exported"] integerValue];
+    alert.messageText = failed > 0 ? @"AAF batch finished with errors" : @"AAF batch ready";
+    NSMutableString *info = [NSMutableString string];
+    [info appendFormat:@"Folder: %@\n", res[@"output_dir"] ?: outputDir ?: @""];
+    [info appendFormat:@"Projects: %ld of %ld exported%@\n", (long)exported, (long)[res[@"total"] integerValue], failed > 0 ? [NSString stringWithFormat:@", %ld failed", (long)failed] : @""];
+    NSArray *files = [res[@"files"] isKindOfClass:[NSArray class]] ? res[@"files"] : @[];
+    if (files.count) {
+        [info appendString:@"\nFiles:\n"];
+        NSUInteger shown = 0;
+        for (NSDictionary *f in files) {
+            if (shown >= 20) { [info appendString:@"• …\n"]; break; }
+            NSString *line = [NSString stringWithFormat:@"• %@", f[@"file"] ?: f[@"name"] ?: @""];
+            if (f[@"aaf_size_bytes"]) line = [line stringByAppendingFormat:@" (%.2f MB)", [f[@"aaf_size_bytes"] doubleValue] / 1048576.0];
+            if (f[@"clip_count"]) line = [line stringByAppendingFormat:@", clips: %@", f[@"clip_count"]];
+            if (f[@"track_count"]) line = [line stringByAppendingFormat:@", tracks: %@", f[@"track_count"]];
+            if ([f[@"warning_count"] integerValue] > 0) line = [line stringByAppendingFormat:@", warnings: %@", f[@"warning_count"]];
+            [info appendFormat:@"%@\n", line];
+            shown++;
+        }
+    }
+    NSArray *errors = [res[@"errors"] isKindOfClass:[NSArray class]] ? res[@"errors"] : @[];
+    if (errors.count) {
+        [info appendString:@"\nFailed:\n"];
+        NSUInteger shown = 0;
+        for (NSDictionary *e in errors) {
+            if (shown >= 10) { [info appendString:@"• …\n"]; break; }
+            [info appendFormat:@"• %@: %@\n", e[@"name"] ?: @"", e[@"error"] ?: @""];
+            shown++;
+        }
+    }
+    alert.informativeText = info;
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
+}
+
+static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *outSkipSilent, BOOL *outEmbedAudio) {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Export AAF";
+    alert.informativeText = message ?: @"";
+    NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 100)];
+    NSTextField *lbl = [NSTextField labelWithString:@"Handles, frames:"];
+    lbl.frame = NSMakeRect(0, 74, 140, 20);
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 71, 80, 24)];
+    field.stringValue = @"15";
+    NSButton *chkSilent = [NSButton checkboxWithTitle:@"Skip silent clips (below -80 dBFS)" target:nil action:nil];
+    chkSilent.frame = NSMakeRect(0, 46, 440, 20);
+    chkSilent.state = NSControlStateValueOn;
+    NSButton *chkEmbed = [NSButton checkboxWithTitle:@"Embed audio in AAF (single file)" target:nil action:nil];
+    chkEmbed.frame = NSMakeRect(0, 22, 440, 20);
+    chkEmbed.state = NSControlStateValueOn;
+    NSTextField *lbl2 = [NSTextField labelWithString:@"0-250; clamped to source file edges. Unchecked embed: AAF links WAVs from a sibling folder."];
+    lbl2.frame = NSMakeRect(0, 0, 440, 18);
+    lbl2.font = [NSFont systemFontOfSize:11];
+    lbl2.textColor = [NSColor secondaryLabelColor];
+    [acc addSubview:lbl]; [acc addSubview:field]; [acc addSubview:chkSilent]; [acc addSubview:chkEmbed]; [acc addSubview:lbl2];
+    alert.accessoryView = acc;
+    [alert addButtonWithTitle:@"Export"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert layout];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return NO;
+    NSInteger frames = field.stringValue.integerValue;
+    if (frames < 0) frames = 0;
+    if (frames > 250) frames = 250;
+    if (outHandles) *outHandles = frames;
+    if (outSkipSilent) *outSkipSilent = (chkSilent.state == NSControlStateValueOn);
+    if (outEmbedAudio) *outEmbedAudio = (chkEmbed.state == NSControlStateValueOn);
+    return YES;
+}
+
 @implementation EAExportController
 + (instancetype)shared {
     static EAExportController *c;
@@ -784,6 +1095,11 @@ static void EAShowResultAlert(NSDictionary *res, NSString *aafPath) {
 }
 - (void)runInteractive {
     @try {
+        NSArray *selectedProjects = EABrowserSelectedProjects();
+        if (selectedProjects.count > 0) {
+            [self runBatchInteractive:selectedProjects];
+            return;
+        }
         id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
         id tl = getTL ? getTL() : nil;
         id seq = tl ? EAMsg(tl, "sequence") : nil;
@@ -842,6 +1158,53 @@ static void EAShowResultAlert(NSDictionary *res, NSString *aafPath) {
         EAShowResultAlert(@{@"error": [NSString stringWithFormat:@"Dialog error: %@", e.reason ?: @"exception"]}, nil);
     }
 }
+- (void)runBatchInteractive:(NSArray *)projects {
+    @try {
+        NSOpenPanel *op = [NSOpenPanel openPanel];
+        op.title = @"Export AAF - Choose Output Folder";
+        op.prompt = @"Choose Folder";
+        op.canChooseDirectories = YES;
+        op.canChooseFiles = NO;
+        op.canCreateDirectories = YES;
+        op.allowsMultipleSelection = NO;
+        if ([op runModal] != NSModalResponseOK || !op.URL) return;
+        NSString *outDir = op.URL.path;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSDictionary *proj in projects) {
+            NSString *n = [proj isKindOfClass:[NSDictionary class]] ? (proj[@"name"] ?: @"Timeline") : (EAStrTrunc(EAMsg(proj, "displayName"), 200) ?: @"Timeline");
+            if (n.length) [names addObject:n];
+        }
+        NSMutableString *msg = [NSMutableString stringWithFormat:@"Projects: %lu selected (batch export)\nFolder: %@\n", (unsigned long)projects.count, outDir];
+        if (names.count) {
+            [msg appendString:@"\n"];
+            NSUInteger shown = 0;
+            for (NSString *n in names) {
+                if (shown >= 8) { [msg appendString:@"• …\n"]; break; }
+                [msg appendFormat:@"• %@\n", n];
+                shown++;
+            }
+        }
+        [msg appendString:@"\nFormat: WAV 48 kHz / 24-bit, mono/stereo as in source. Each project gets one AAF in the chosen folder; non-project selection is ignored."];
+        NSInteger handles = 15; BOOL skipSilent = YES; BOOL embedAudio = YES;
+        if (!EAShowSettingsAlert(msg, &handles, &skipSilent, &embedAudio)) return;
+        [self startBatchToDir:outDir projects:projects handles:handles skipSilent:skipSilent embedAudio:embedAudio];
+    } @catch (NSException *e) {
+        EALog(@"runBatchInteractive exception: %@", e);
+        EAShowResultAlert(@{@"error": [NSString stringWithFormat:@"Dialog error: %@", e.reason ?: @"exception"]}, nil);
+    }
+}
+
+- (void)startBatchToDir:(NSString *)outputDir projects:(NSArray *)projects handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio {
+    EAShowProgress([NSString stringWithFormat:@"Preparing %lu project(s)...", (unsigned long)projects.count]);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *res = EABatchExportBlocking(projects, outputDir, frames, skipSilent, embedAudio, ^(NSString *text) {
+            EAShowProgress(text);
+        });
+        EAHideProgress();
+        EAShowBatchResultAlert(res, outputDir);
+    });
+}
+
 - (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio {
     EAShowProgress(@"Rendering WAV from source media and building AAF...");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

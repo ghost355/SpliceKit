@@ -53,3 +53,11 @@ Native plugin id `com.pavel.export-aaf`, built for Apple silicon (`arm64`, macOS
 - Compound clips are not flattened internally: their visible outer clip range is mapped into the wrapper's media; FCP timeline model wrappers are traversed as clip wrappers, and nested media components supply the audio channels.
 - AAF stereo is represented as L/R mono tracks (universal import compatibility); linked mode WAV stays stereo.
 - With embedded audio, a single AAF carries PCM inside; Cubase/Logic cannot show linked WAVs if the sibling Audio folder was not sent, so embedded is the safe single-file delivery. Disk check accounts for temp WAV + AAF (~2× rendered size).
+
+## Batch export (browser-selected projects)
+
+- Select one or more **projects** in the browser (list or filmstrip; Cmd/Shift multi-select) and choose `Splices ▸ Export AAF…`.
+- When projects are selected, the plugin resolves each project to its loaded `FFSequenceRecord.sequence` (`FFLibrary.allSequenceRecords`, matched by name + library) — the browser selection itself (`FFOrganizerFilmstripModule.selectedItems`) holds lightweight `FFAnchoredSequence` proxies, not the timeline content. Non-project selection items are ignored.
+- You choose an output folder once; each project produces `<project name>.aaf` there (invalid filename chars replaced with `_`; duplicate/existing names get ` 2`, ` 3`, …). Settings (handles, Skip silent, Embed audio) apply to the whole batch.
+- Export runs project by project without switching the active timeline; a summary dialog lists files, clips/track counts, warnings and per-project errors.
+- RPC debug: `exportaaf.selected` (selected project names + resolved flag), `exportaaf.batch` (`output_dir`, `handles_frames`, `skip_silent`, `embed_audio`).
