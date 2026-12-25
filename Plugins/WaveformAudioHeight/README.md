@@ -52,3 +52,9 @@ Copy `plugin.json`, `config.json` and the built dylib there and restart FCP.
 - every entry point is wrapped in `@try/@catch` — an uncaught exception inside a
   menu action is fatal in FCP;
 - config objects are retained explicitly (the plugin is built without ARC).
+
+## Mirrored waveform (up/down)
+
+Menu `Splices ▸ Audio Waveform ▸ Mirrored Waveform (up/down)` (default ON, config key `mirrored`). For audio-only timeline clips the waveform bitmap is drawn double-sided: the original amplitude is scaled into the upper half (baseline at the vertical centre) and its vertical mirror fills the lower half. Implemented by observing `CALayer setContents:` on the audio waveform layer and re-mirroring the CGImage/NSImage bitmap; clips with video are not touched. Turn the menu item off to restore one-sided waves.
+
+Rollback point before this change: git tag `waveform-before-mirror`, plus `WaveformAudioHeight.dylib.bak` and `config.json.bak` in the installed plugin folder.

@@ -71,6 +71,7 @@ static void SKLoadConfig(void) {
         cfg[@"enabled"] = [d[@"enabled"] isKindOfClass:[NSNumber class]] ? d[@"enabled"] : @YES;
         cfg[@"factor"] = [d[@"factor"] isKindOfClass:[NSNumber class]] ? d[@"factor"] : @0.9;
         cfg[@"referenceContrast"] = [d[@"referenceContrast"] isKindOfClass:[NSNumber class]] ? d[@"referenceContrast"] : @NO;
+        cfg[@"mirrored"] = [d[@"mirrored"] isKindOfClass:[NSNumber class]] ? d[@"mirrored"] : @YES;
         cfg[@"contrastBoost"] = [d[@"contrastBoost"] isKindOfClass:[NSNumber class]] ? d[@"contrastBoost"] : @0.22;
         double f = [cfg[@"factor"] doubleValue];
         if (!(f >= 0.2 && f <= 1.0)) cfg[@"factor"] = @0.9;
@@ -131,6 +132,253 @@ static BOOL SKInstallHeightSwizzle(void) {
 }
 
 // ---------------------------------------------------------------------------
+#pragma mark - Mirrored waveform (double-sided, up/down)
+
+// FCP draws the timeline waveform as a transparent bitmap on a plain CALayer
+// under FFFilmstripLayer (the cell's audioLayer), amplitude rising from the
+// bottom edge. To obtain the usual double-sided wave, scale that bitmap into
+// the upper half (baseline at the vertical centre) and draw its vertical
+// mirror into the lower half. Only audio-only cells are touched.
+
+static void (*g_origSetContents)(id, SEL, id) = NULL;
+static BOOL g_contentsSwizzled = NO;
+static BOOL g_inMirrorHook = NO;
+static char kMirrorOrigKey;
+static int g_mirrorApplied = 0;
+static int g_mirrorNoApply = 0;
+
+// Build a mirrored copy of an NSImage (waveform bitmap). Returns retained image.
+static NSImage *SKMirroredWaveformImage(NSImage *src) {
+    @try {
+        if (!src) return nil;
+        NSSize sz = src.size;
+        if (sz.width < 1.0 || sz.height < 2.0) return nil;
+        NSImage *out = [[NSImage alloc] initWithSize:sz];
+        if (!out) return nil;
+        [out lockFocus];
+        [[NSColor clearColor] setFill];
+        NSRectFill(NSMakeRect(0, 0, sz.width, sz.height));
+        CGFloat half = sz.height / 2.0;
+        [src drawInRect:NSMakeRect(0, half, sz.width, half) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
+        [ctx saveGraphicsState];
+        CGContextRef cg = ctx.CGContext;
+        CGContextTranslateCTM(cg, 0.0, half);
+        CGContextScaleCTM(cg, 1.0, -1.0);
+        [src drawInRect:NSMakeRect(0, 0, sz.width, half) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [ctx restoreGraphicsState];
+        [out unlockFocus];
+        out.template = src.template;
+        return out;
+    } @catch (NSException *e) {
+        SKLog(@"mirror image failed: %@", e.reason);
+        return nil;
+    }
+}
+
+// Build a mirrored copy of a CGImage waveform bitmap. Returns retained image.
+static CGImageRef SKMirroredCGImage(CGImageRef src) {
+    if (!src) return NULL;
+    size_t w = CGImageGetWidth(src), h = CGImageGetHeight(src);
+    if (w < 1 || h < 2) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo bi = kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
+    if (!ctx) { if (cs) CGColorSpaceRelease(cs); return NULL; }
+    CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
+    CGFloat half = h / 2.0;
+    CGContextDrawImage(ctx, CGRectMake(0, half, w, half), src);
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0.0, half);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, half), src);
+    CGContextRestoreGState(ctx);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (cs) CGColorSpaceRelease(cs);
+    return out;
+}
+
+// True when layer is the audio waveform layer of an audio-only filmstrip cell.
+static BOOL SKIsAudioWaveformLayer(CALayer *layer) {
+    @try {
+        CALayer *sup = layer.superlayer;
+        if (!sup) return NO;
+        Class fsCls = NSClassFromString(@"FFFilmstripLayer");
+        if (!fsCls || ![sup isKindOfClass:fsCls]) return NO;
+        id cells = nil;
+        @try { cells = [sup valueForKey:@"_cellArray"]; } @catch (NSException *e) { cells = nil; }
+        if (![cells isKindOfClass:[NSArray class]]) return NO;
+        for (id cell in (NSArray *)cells) {
+            @try {
+                SEL alSel = NSSelectorFromString(@"audioLayer");
+                id al = [cell respondsToSelector:alSel] ? ((id (*)(id, SEL))objc_msgSend)(cell, alSel) : nil;
+                if (al != (id)layer) continue;
+                BOOL audioOnly = NO;
+                @try {
+                    id v = [cell valueForKey:@"audioOnly"];
+                    if ([v isKindOfClass:[NSNumber class]]) audioOnly = [v boolValue];
+                } @catch (NSException *e) { }
+                if (!audioOnly) return NO;
+                return YES;
+            } @catch (NSException *e) { }
+        }
+    } @catch (NSException *e) { }
+    return NO;
+}
+
+// Transform layer.contents in place (or restore original when off).
+static void SKApplyMirrorToWaveformLayer(CALayer *layer, BOOL on) {
+    @try {
+        if (!layer) return;
+        id associated = objc_getAssociatedObject(layer, &kMirrorOrigKey);
+        id current = layer.contents;
+        if (!on) {
+            if (!associated) return;
+            if ([associated isKindOfClass:[NSValue class]]) {
+                CGImageRef orig = (CGImageRef)[(NSValue *)associated pointerValue];
+                if (orig) {
+                    if (g_origSetContents) g_origSetContents(layer, NSSelectorFromString(@"setContents:"), (__bridge id)orig);
+                    CFRelease(orig);
+                }
+            } else {
+                if (g_origSetContents) g_origSetContents(layer, NSSelectorFromString(@"setContents:"), associated);
+            }
+            objc_setAssociatedObject(layer, &kMirrorOrigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        // Mirror source: stored original if already transformed, else current content.
+        id source = associated ? associated : current;
+        if (!source) return;
+        id replaced = nil;
+        CGImageRef createdCG = NULL;
+        if (associated && associated == current) {
+            // Current already equals the original (untransformed).
+        }
+        // Association may hold NSValue pointer for CGImage originals.
+        if ([associated isKindOfClass:[NSValue class]]) source = (__bridge id)(void *)[(NSValue *)associated pointerValue];
+        if ([source isKindOfClass:[NSImage class]]) {
+            NSImage *m = SKMirroredWaveformImage((NSImage *)source);
+            if (m) { replaced = m; }
+        } else if (source) {
+            CFTypeID tid = CFGetTypeID((__bridge CFTypeRef)source);
+            if (tid == CGImageGetTypeID()) {
+                CGImageRef m = SKMirroredCGImage((CGImageRef)source);
+                if (m) { createdCG = m; replaced = (__bridge id)m; }
+            }
+        }
+        if (!replaced) {
+            if (g_mirrorNoApply < 8) { g_mirrorNoApply++; SKLog(@"mirror no-transform contents class=%@", NSStringFromClass([source class])); }
+            return;
+        }
+        if (!associated) {
+            // Keep the original alive so we can restore/retransform later.
+            if ([source isKindOfClass:[NSImage class]]) {
+                objc_setAssociatedObject(layer, &kMirrorOrigKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else {
+                CGImageRef origCG = (CGImageRef)source;
+                if (origCG) { CFRetain(origCG); objc_setAssociatedObject(layer, &kMirrorOrigKey, [NSValue valueWithPointer:origCG], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+            }
+        }
+        if (g_origSetContents) g_origSetContents(layer, NSSelectorFromString(@"setContents:"), replaced);
+        if (createdCG) CFRelease(createdCG);
+        if (replaced && [replaced isKindOfClass:[NSImage class]]) [(NSImage *)replaced release];
+        if (g_mirrorApplied < 8) { g_mirrorApplied++; SKLog(@"mirror applied contents class=%@", NSStringFromClass([source class])); }
+    } @catch (NSException *e) {
+        SKLog(@"mirror apply exception: %@", e.reason);
+    }
+}
+
+static void SKSetContents(id self, SEL _cmd, id contents) {
+    id newContents = contents;
+    id replacedNS = nil;
+    CGImageRef createdCG = NULL;
+    @try {
+        if (!g_inMirrorHook && g_config && [g_config[@"mirrored"] boolValue] && contents && SKIsAudioWaveformLayer((CALayer *)self)) {
+            if (g_mirrorNoApply < 8) { g_mirrorNoApply++; Class oc = object_getClass(contents); SKLog(@"mirror wave layer contents class=%s", oc ? class_getName(oc) : "nil"); }
+            if ([contents isKindOfClass:[NSImage class]]) {
+                NSImage *m = SKMirroredWaveformImage((NSImage *)contents);
+                if (m) { replacedNS = m; newContents = m; }
+            } else {
+                CFTypeID tid = CFGetTypeID((__bridge CFTypeRef)contents);
+                if (tid == CGImageGetTypeID()) {
+                    CGImageRef m = SKMirroredCGImage((CGImageRef)contents);
+                    if (m) { createdCG = m; newContents = (__bridge id)m; }
+                }
+            }
+            if (newContents != contents) {
+                if ([contents isKindOfClass:[NSImage class]]) {
+                    objc_setAssociatedObject(self, &kMirrorOrigKey, contents, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                } else {
+                    CGImageRef origCG = (CGImageRef)contents;
+                    if (origCG) { CFRetain(origCG); objc_setAssociatedObject(self, &kMirrorOrigKey, [NSValue valueWithPointer:origCG], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+                }
+                if (g_mirrorApplied < 8) { g_mirrorApplied++; SKLog(@"mirror setContents class=%@", NSStringFromClass([contents class])); }
+            }
+        }
+    } @catch (NSException *e) {
+        SKLog(@"mirror setContents exception: %@", e.reason);
+    }
+    if (g_origSetContents) g_origSetContents(self, _cmd, newContents);
+    if (createdCG) CFRelease(createdCG);
+    if (replacedNS) [replacedNS release];
+}
+
+static BOOL SKInstallMirrorSwizzle(void) {
+    if (g_contentsSwizzled) return YES;
+    Class cls = NSClassFromString(@"CALayer");
+    if (!cls) return NO;
+    SEL sel = NSSelectorFromString(@"setContents:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)SKSetContents) { g_contentsSwizzled = YES; return YES; }
+    g_origSetContents = (void (*)(id, SEL, id))cur;
+    method_setImplementation(m, (IMP)SKSetContents);
+    g_contentsSwizzled = YES;
+    return YES;
+}
+
+static NSView *SKTimelineView(void) {
+    @try {
+        Class appCls = NSClassFromString(@"PEAppController");
+        if (appCls) {
+            id app = ((id (*)(id, SEL))objc_msgSend)(appCls, NSSelectorFromString(@"appController"));
+            id mod = app ? [app valueForKey:@"activeEditorModule"] : nil;
+            id tv = mod ? [mod valueForKey:@"timelineView"] : nil;
+            if ([tv isKindOfClass:[NSView class]]) return (NSView *)tv;
+        }
+    } @catch (NSException *e) { }
+    return nil;
+}
+
+static void SKWalkMirrorLayers(CALayer *layer, BOOL on, int depth, int *changed) {
+    if (!layer || depth > 40) return;
+    @try {
+        if (SKIsAudioWaveformLayer(layer)) {
+            BOOL hasOrig = objc_getAssociatedObject(layer, &kMirrorOrigKey) != nil;
+            if (on || hasOrig) { SKApplyMirrorToWaveformLayer(layer, on); (*changed)++; }
+        }
+        for (CALayer *s in [layer.sublayers copy]) SKWalkMirrorLayers(s, on, depth + 1, changed);
+    } @catch (NSException *e) { }
+}
+
+static void SKRefreshMirroredWaveforms(void) {
+    @try {
+        if (!g_config) return;
+        BOOL on = [g_config[@"mirrored"] boolValue];
+        NSView *tv = SKTimelineView();
+        if (!tv) { SKLog(@"mirror refresh: no timeline view"); return; }
+        int changed = 0;
+        SKWalkMirrorLayers(tv.layer, on, 0, &changed);
+        SKLog(@"mirror refresh on=%d changed=%d", (int)on, changed);
+    } @catch (NSException *e) {
+        SKLog(@"mirror refresh exception: %@", e.reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+#pragma mark - Reference waveform contrast// ---------------------------------------------------------------------------
 #pragma mark - Reference waveform contrast
 
 static NSColor *(*g_origRefForBase)(id, SEL, NSColor *) = NULL;
@@ -245,6 +493,7 @@ static NSArray<NSNumber *> *SKHeightSteps(void) {
 @interface SKWaveformMenuController : NSObject <NSMenuDelegate>
 @property (nonatomic, strong) NSMenu *submenu;
 @property (nonatomic, strong) NSMenuItem *enabledItem;
+@property (nonatomic, strong) NSMenuItem *mirroredItem;
 @property (nonatomic, strong) NSMenuItem *contrastItem;
 @property (nonatomic, strong) NSArray<NSMenuItem *> *contrastItems;
 @property (nonatomic, strong) NSArray<NSMenuItem *> *heightItems;
@@ -268,6 +517,21 @@ static NSArray<NSNumber *> *SKHeightSteps(void) {
         SKScheduleRelayout();
     } @catch (NSException *e) {
         SKLog(@"toggleEnabled failed: %@ — %@", e.name, e.reason);
+    }
+}
+
+- (void)toggleMirrored:(NSMenuItem *)sender {
+    @try {
+        g_config[@"mirrored"] = @( ![g_config[@"mirrored"] boolValue]);
+        SKSaveConfig();
+        [self refreshState];
+        SKLog(@"mirrored -> %@", g_config[@"mirrored"]);
+        SKScheduleRelayout();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try { SKRefreshMirroredWaveforms(); } @catch (NSException *e) { }
+        });
+    } @catch (NSException *e) {
+        SKLog(@"toggleMirrored failed: %@ — %@", e.name, e.reason);
     }
 }
 
@@ -304,6 +568,7 @@ static NSArray<NSNumber *> *SKHeightSteps(void) {
 - (void)refreshState {
     @try {
         self.enabledItem.state = [g_config[@"enabled"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        self.mirroredItem.state = [g_config[@"mirrored"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         NSInteger contrastPct = (NSInteger)llround([g_config[@"contrastBoost"] doubleValue] * 100.0);
         if (![g_config[@"referenceContrast"] boolValue]) contrastPct = 0;
         for (NSMenuItem *it in self.contrastItems) {
@@ -349,6 +614,13 @@ static BOOL SKInstallMenu(void) {
         enabled.target = ctl;
         [sub addItem:enabled];
         ctl.enabledItem = enabled;
+
+        NSMenuItem *mirrored = [[NSMenuItem alloc] initWithTitle:@"Mirrored Waveform (up/down)"
+                                                          action:@selector(toggleMirrored:)
+                                                   keyEquivalent:@""];
+        mirrored.target = ctl;
+        [sub addItem:mirrored];
+        ctl.mirroredItem = mirrored;
 
         [sub addItem:[NSMenuItem separatorItem]];
 
@@ -423,18 +695,24 @@ static void SKBootstrap(void) {
             SKLoadConfig();
             BOOL h = SKInstallHeightSwizzle();
             BOOL r = SKInstallReferenceSwizzles();
-            SKLog(@"bootstrap enabled=%@ factor=%.2f contrast=%@ height=%d ref=%d",
-                  g_config[@"enabled"], [g_config[@"factor"] doubleValue],
-                  g_config[@"referenceContrast"], h, r);
+            BOOL m = SKInstallMirrorSwizzle();
+            SKLog(@"bootstrap enabled=%@ mirrored=%@ factor=%.2f contrast=%@ height=%d ref=%d mirror=%d",
+                  g_config[@"enabled"], g_config[@"mirrored"], [g_config[@"factor"] doubleValue],
+                  g_config[@"referenceContrast"], h, r, m);
 
-            if (!h) {
+            if (!h || !m) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
-                    @try { if (SKInstallHeightSwizzle()) SKLog(@"height swizzle installed late"); }
+                    @try { if (!h && SKInstallHeightSwizzle()) SKLog(@"height swizzle installed late"); }
+                    @catch (NSException *e) { }
+                    @try { if (!m && SKInstallMirrorSwizzle()) SKLog(@"mirror swizzle installed late"); }
                     @catch (NSException *e) { }
                 });
             }
             dispatch_async(dispatch_get_main_queue(), ^{ SKScheduleMenuInstall(0); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                @try { SKRefreshMirroredWaveforms(); } @catch (NSException *e) { }
+            });
         } @catch (NSException *e) {
             NSLog(@"[WaveformAudioHeight] bootstrap failed: %@", e.reason);
         }
