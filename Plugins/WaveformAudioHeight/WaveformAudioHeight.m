@@ -109,6 +109,9 @@ static double SKWaveformHeight(id self, SEL _cmd) {
                 CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, @selector(bounds));
                 double f = [g_config[@"factor"] doubleValue];
                 if (b.size.height > 1.0 && f > 0.05) {
+                    // Mirrored mode: keep the waveform layer full height and let the
+                    // mirror transform scale the band and centre it in the clip.
+                    if ([g_config[@"mirrored"] boolValue]) return b.size.height;
                     return b.size.height * f;
                 }
             }
@@ -158,14 +161,20 @@ static NSImage *SKMirroredWaveformImage(NSImage *src) {
         [out lockFocus];
         [[NSColor clearColor] setFill];
         NSRectFill(NSMakeRect(0, 0, sz.width, sz.height));
-        CGFloat half = sz.height / 2.0;
-        [src drawInRect:NSMakeRect(0, half, sz.width, half) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        CGFloat factor = 1.0;
+        if (g_config && [g_config[@"enabled"] boolValue]) {
+            double f = [g_config[@"factor"] doubleValue];
+            if (f >= 0.2 && f <= 1.0) factor = (CGFloat)f;
+        }
+        CGFloat center = sz.height / 2.0;
+        CGFloat halfBand = sz.height * factor / 2.0;
+        [src drawInRect:NSMakeRect(0, center, sz.width, halfBand) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
         [ctx saveGraphicsState];
         CGContextRef cg = ctx.CGContext;
-        CGContextTranslateCTM(cg, 0.0, half);
+        CGContextTranslateCTM(cg, 0.0, center);
         CGContextScaleCTM(cg, 1.0, -1.0);
-        [src drawInRect:NSMakeRect(0, 0, sz.width, half) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [src drawInRect:NSMakeRect(0, 0, sz.width, halfBand) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         [ctx restoreGraphicsState];
         [out unlockFocus];
         out.template = src.template;
@@ -186,12 +195,18 @@ static CGImageRef SKMirroredCGImage(CGImageRef src) {
     CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
     if (!ctx) { if (cs) CGColorSpaceRelease(cs); return NULL; }
     CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
-    CGFloat half = h / 2.0;
-    CGContextDrawImage(ctx, CGRectMake(0, half, w, half), src);
+    CGFloat factor = 1.0;
+    if (g_config && [g_config[@"enabled"] boolValue]) {
+        double f = [g_config[@"factor"] doubleValue];
+        if (f >= 0.2 && f <= 1.0) factor = (CGFloat)f;
+    }
+    CGFloat center = h / 2.0;
+    CGFloat halfBand = h * factor / 2.0;
+    CGContextDrawImage(ctx, CGRectMake(0, center, w, halfBand), src);
     CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, 0.0, half);
+    CGContextTranslateCTM(ctx, 0.0, center);
     CGContextScaleCTM(ctx, 1.0, -1.0);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, half), src);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, halfBand), src);
     CGContextRestoreGState(ctx);
     CGImageRef out = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
@@ -477,10 +492,17 @@ static void SKForceTimelineRelayout(void) {
     }
 }
 
+static void SKScheduleMirrorRefresh(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @try { SKRefreshMirroredWaveforms(); } @catch (NSException *e) { }
+    });
+}
+
 static void SKScheduleRelayout(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try { SKForceTimelineRelayout(); } @catch (NSException *e) { }
     });
+    SKScheduleMirrorRefresh();
 }
 
 // ---------------------------------------------------------------------------
