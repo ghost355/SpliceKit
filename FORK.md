@@ -133,8 +133,13 @@ and `install.sh`.
   (below −80 dBFS, handles ignored), video-embedded audio included; audio can be
   embedded in the AAF (RIFF WAV essence, single file) or linked as a sibling
   `<name> Audio/` folder; strict importer layout (AAF 1.1, per-channel mono WAVs,
-  `WAVEDescriptor`). Also exports a batch of projects selected in the browser
-  into one chosen folder (`exportaaf.selected` / `exportaaf.batch` RPC).
+  `WAVEDescriptor`). Optional **Use In-Out range** trims AAF clips and duration
+  to the timeline In-Out marks. Optional **Render video alongside AAF** renders
+  a light reference video next to the AAF with the same base name using FCP's
+  Share presets (default **MP4 Mail**; also MP4 Digital, Preview Telegram,
+  Export File, ProRes, HEVC, EFIR/MXF); with In-Out checked the video is
+  rendered for the same range. Also exports a batch of projects selected in the
+  browser into one chosen folder (`exportaaf.selected` / `exportaaf.batch` RPC).
 - **`Plugins/ArchiveConsolidate`** — `Splices ▸ Archive / Consolidate…` builds
   `<parent>/<project>/<project>.fcpxml` + `Media/`: normal video/audio clips
   transcoded with handles (default 25 frames) to ProRes 422 Proxy / 422 / 422 HQ

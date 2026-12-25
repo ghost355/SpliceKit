@@ -11,9 +11,11 @@
 //    • mono / stereo kept as in the source; no empty tracks;
 //    • linked WAVs in "<name> Audio/" next to the .aaf.
 //
-//  The assignment dialog exposes the handles length. The WAV rendering and AAF
-//  authoring are done by a bundled Python helper (export_aaf.py + vendored pyaaf2)
-//  spawned with NSTask.
+//  The assignment dialog exposes handles length, Skip silent, Embed audio,
+//  Use In-Out range, Render video alongside AAF and the video preset (default
+//  MP4 Mail). The WAV rendering and AAF authoring are done by a bundled Python
+//  helper (export_aaf.py + vendored pyaaf2) spawned with NSTask. Reference video
+//  is rendered by FCP's own Share pipeline via the chosen destination/preset.
 //
 //  Hard rules: no Objective-C exception may escape a menu action or an RPC
 //  handler (FCP treats uncaught exceptions as fatal). All model access happens
@@ -101,6 +103,9 @@ static BOOL EAFetchRange(id o, const char *sel, CMTimeRange *out) {
     if (out) *out = r;
     return YES;
 }
+
+static BOOL EAReadInOutRangeSeconds(double *startSec, double *endSec);
+static NSArray<NSString *> *EAVideoPresetNames(void);
 
 #pragma mark - Model helpers (verified selectors only)
 
@@ -281,7 +286,7 @@ typedef struct {
     double sourceIn;
 } EARangeSecs;
 
-static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio) {
+static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio, BOOL useInOut, double inSec, double outSec) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     NSMutableArray *clips = [NSMutableArray array];
     NSMutableArray *warnings = [NSMutableArray array];
@@ -327,6 +332,27 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
             if (sum > 0) durationSec = sum;
         }
         if (!(durationSec > 0)) warn(@"Timeline duration unavailable - AAF will end at the last clip.");
+
+        BOOL trim = useInOut;
+        double rangeStart = inSec;
+        double rangeEnd = outSec;
+        if (trim) {
+            if (!isfinite(rangeStart) || !isfinite(rangeEnd) || !(rangeEnd > rangeStart + 0.0005)) {
+                out[@"error"] = @"In-Out range is empty or invalid.";
+                return out;
+            }
+            if (rangeStart < 0) rangeStart = 0;
+            if (durationSec > 0 && rangeStart >= durationSec - 0.0005) {
+                out[@"error"] = @"In-Out range starts outside the timeline.";
+                return out;
+            }
+            if (durationSec > 0 && rangeEnd > durationSec) rangeEnd = durationSec;
+            if (!(rangeEnd > rangeStart + 0.0005)) {
+                out[@"error"] = @"In-Out range is outside the timeline.";
+                return out;
+            }
+            durationSec = rangeEnd - rangeStart;
+        }
 
         NSInteger handles = handlesFrames;
         if (handles < 0) handles = 0;
@@ -392,6 +418,19 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
                         } else if (fabs(gsDur - srcDur) > MAX(0.002, fabs(gsDur) * 0.0005)) {
                             warn([NSString stringWithFormat:@"Skipped retimed/speed-changed clip: %@", wrapName]);
                         } else {
+                            double clipStartT = gsStart, clipDurT = gsDur, clipSrcInT = srcIn;
+                            BOOL insideRange = YES;
+                            if (trim) {
+                                double os = MAX(gsStart, rangeStart);
+                                double oe = MIN(gsStart + gsDur, rangeEnd);
+                                if (oe - os <= 0.0005) {
+                                    insideRange = NO;
+                                } else {
+                                    clipSrcInT = srcIn + (os - gsStart);
+                                    clipStartT = os - rangeStart;
+                                    clipDurT = oe - os;
+                                }
+                            }
                             NSMutableArray *wrapAudioRoles = [NSMutableArray array];
                             for (NSDictionary *ri in EARoleInfos(item, YES)) {
                                 if (![wrapAudioRoles containsObject:ri[@"main"]]) [wrapAudioRoles addObject:ri[@"main"]];
@@ -407,7 +446,7 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
 
                             NSInteger leafCount = (NSInteger)leaves.count;
                             NSInteger added = 0;
-                            for (id lf in leaves) {
+                            if (insideRange) for (id lf in leaves) {
                                 NSString *leafName = EAStrTrunc(EAMsg(lf, "displayName"), 200) ?: @"";
                                 NSArray *leafRoles = EARoleInfos(lf, NO);
                                 NSDictionary *firstAudio = nil;
@@ -441,19 +480,18 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
                                     @"role": roleName,
                                     @"channel_index": @(chIdx),
                                     @"leaf_count": @(leafCount),
-                                    @"start": EARound(gsStart) ?: @0,
-                                    @"duration": EARound(gsDur) ?: @0,
-                                    @"source_in": EARound(srcIn) ?: @0,
+                                    @"start": EARound(clipStartT) ?: @0,
+                                    @"duration": EARound(clipDurT) ?: @0,
+                                    @"source_in": EARound(clipSrcInT) ?: @0,
                                     @"source": srcPath ?: @""
                                 };
                                 [clips addObject:c];
                                 added++;
                             }
-                            if (added > 0) {
-                                // Also collect connected clips anchored to this wrapper.
-                                for (id c in EAAnchoredItems(item)) if (weakWalk) weakWalk(c, depth + 1);
-                                return;
-                            }
+                            (void)added;
+                            // Also collect connected clips anchored to this wrapper.
+                            for (id c in EAAnchoredItems(item)) if (weakWalk) weakWalk(c, depth + 1);
+                            return;
                         }
                     }
                     // No usable audio or skipped: still scan anchored connected items.
@@ -475,9 +513,14 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
             warn([NSString stringWithFormat:@"Video transitions/layers are not exported (skipped %lu).", (unsigned long)transitionCount]);
         }
         if (!clips.count) {
-            out[@"error"] = @"No audio clips found in the timeline.";
+            out[@"error"] = trim ? @"No audio clips found in the In-Out range." : @"No audio clips found in the timeline.";
         }
 
+        out[@"use_inout"] = @(trim);
+        if (trim) {
+            out[@"range_start"] = EARound(rangeStart) ?: @0;
+            out[@"range_end"] = EARound(rangeEnd) ?: @0;
+        }
         out[@"fps"] = EARound(fps) ?: @25;
         out[@"duration"] = EARound(durationSec) ?: @0;
         out[@"sample_rate"] = @48000;
@@ -495,12 +538,12 @@ static NSDictionary *EABuildManifestForSequence(id seq, NSInteger handlesFrames,
     return out;
 }
 
-static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio) {
+static NSDictionary *EABuildManifest(NSInteger handlesFrames, NSString *aafPath, NSString *audioDir, BOOL skipSilent, BOOL embedAudio, BOOL useInOut, double inSec, double outSec) {
     id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
     id tl = getTL ? getTL() : nil;
     id seq = tl ? EAMsg(tl, "sequence") : nil;
     if (!seq) return @{@"error": @"No active timeline in Final Cut Pro."};
-    return EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio);
+    return EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio, useInOut, inSec, outSec);
 }
 
 #pragma mark - Browser project selection
@@ -733,7 +776,7 @@ static NSDictionary *EAExportBlocking(NSString *aafPath, NSInteger handlesFrames
     NSString *audioDir = EAAudioDirForAAF(aafPath);
 
     __block NSDictionary *manifest = nil;
-    void (^build)(void) = ^{ manifest = EABuildManifest(handlesFrames, aafPath, audioDir, skipSilent, embedAudio); };
+    void (^build)(void) = ^{ manifest = EABuildManifest(handlesFrames, aafPath, audioDir, skipSilent, embedAudio, NO, 0, 0); };
     if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
     if (manifest[@"error"]) return manifest;
     return EARunManifestHelper(manifest, aafPath);
@@ -783,7 +826,7 @@ static NSDictionary *EABatchExportBlocking(NSArray *projects, NSString *outputDi
                 continue;
             }
             __block NSDictionary *manifest = nil;
-            void (^build)(void) = ^{ manifest = EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio); };
+            void (^build)(void) = ^{ manifest = EABuildManifestForSequence(seq, handlesFrames, aafPath, audioDir, skipSilent, embedAudio, NO, 0, 0); };
             if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
             if (!manifest || manifest[@"error"]) {
                 NSString *err = manifest[@"error"] ?: @"manifest unavailable";
@@ -824,6 +867,379 @@ static NSDictionary *EABatchExportBlocking(NSArray *projects, NSString *outputDi
     return out;
 }
 
+#pragma mark - In-Out range + video export
+
+static NSView *EAFindTimelineViewRecursive(NSView *v, NSInteger depth) {
+    if (!v || depth > 40) return nil;
+    if ([NSStringFromClass([v class]) isEqualToString:@"FFProTimelineView"]) return v;
+    for (NSView *sub in v.subviews) {
+        NSView *hit = EAFindTimelineViewRecursive(sub, depth + 1);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+// Must be called on the main thread. Reads FFProTimelineView.inOutTimeRange.
+static BOOL EAReadInOutRangeSeconds(double *startSec, double *endSec) {
+    if (![NSThread isMainThread]) return NO;
+    @try {
+        NSView *tv = nil;
+        for (NSWindow *w in [NSApp windows]) {
+            if (!w.isVisible) continue;
+            NSView *hit = EAFindTimelineViewRecursive(w.contentView, 0);
+            if (hit) { tv = hit; break; }
+        }
+        if (!tv) return NO;
+        SEL sel = EASel("inOutTimeRange");
+        if (![tv respondsToSelector:sel]) return NO;
+        NSMethodSignature *sig = [tv methodSignatureForSelector:sel];
+        if (!sig) return NO;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = tv;
+        inv.selector = sel;
+        [inv invoke];
+        CMTimeRange r;
+        memset(&r, 0, sizeof(r));
+        if (sig.methodReturnLength < sizeof(r)) return NO;
+        [inv getReturnValue:&r];
+        if (!EACMTimeValid(r.start) || !EACMTimeValid(r.duration)) return NO;
+        double st = CMTimeGetSeconds(r.start);
+        double du = CMTimeGetSeconds(r.duration);
+        if (!isfinite(st) || !isfinite(du) || !(du > 0.0005)) return NO;
+        if (startSec) *startSec = st;
+        if (endSec) *endSec = st + du;
+        return YES;
+    } @catch (id e) {
+        EALog(@"read inOutTimeRange exception: %@", EAStrTrunc(e, 200) ?: @"");
+        return NO;
+    }
+}
+
+static NSArray<NSString *> *EAVideoPresetNames(void) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    @try {
+        Class sd = objc_getClass("FFShareDestination");
+        id ud = EAMsg((id)sd, "userDestinations");
+        if (![ud isKindOfClass:[NSArray class]]) return names;
+        for (id d in (NSArray *)ud) {
+            NSString *cls = NSStringFromClass([d class]);
+            BOOL videoDest = [cls containsString:@"FFShareCompressorDestination"] ||
+                             [cls containsString:@"FFShareExportMediaDestination"];
+            if (!videoDest) continue;
+            NSString *n = EAStrTrunc(EAMsg(d, "name"), 120);
+            if (!n.length) continue;
+            NSString *low = n.lowercaseString;
+            if ([low containsString:@"wav"] || [low containsString:@"save current frame"] ||
+                [low containsString:@"send frame"] || [low containsString:@"to sound"] ||
+                [low containsString:@"xsend motion"]) continue;
+            if ([names containsObject:n]) continue;
+            [names addObject:n];
+        }
+    } @catch (id e) {
+        EALog(@"video preset list exception: %@", EAStrTrunc(e, 200) ?: @"");
+    }
+    return names;
+}
+
+static NSString *EAVideoExtensionForPreset(NSString *preset) {
+    NSString *low = preset.lowercaseString ?: @"";
+    if ([low containsString:@"mxf"] || [low containsString:@"efir"]) return @"mxf";
+    if ([low containsString:@"mp4"] || [low containsString:@"telegram"] || [low containsString:@"mail"]) return @"mp4";
+    return @"mov";
+}
+
+static id EAFindShareDestinationNamed(NSString *name) {
+    if (!name.length) return nil;
+    @try {
+        Class sd = objc_getClass("FFShareDestination");
+        id ud = EAMsg((id)sd, "userDestinations");
+        if (![ud isKindOfClass:[NSArray class]]) return nil;
+        for (id d in (NSArray *)ud) {
+            NSString *n = EAStrTrunc(EAMsg(d, "name"), 120);
+            if ([n isEqualToString:name]) return d;
+        }
+    } @catch (id e) {
+        EALog(@"find share destination exception: %@", EAStrTrunc(e, 200) ?: @"");
+    }
+    return nil;
+}
+
+static NSString *sEAVideoFolder = nil;
+static NSURL *sEAVideoFileURL = nil;
+static IMP sEAVideoOrigShow = NULL;
+static BOOL sEAVideoSwizzleActive = NO;
+static BOOL sEAVideoUseInOut = NO;
+static double sEAVideoInSec = 0;
+static double sEAVideoOutSec = 0;
+static double sEAVideoFrameSec = 0.04;
+
+static id EAMakeTimecode(double sec, CMTime frameDur) {
+    Class tc = objc_getClass("LKTimecode");
+    if (!tc) return nil;
+    id obj = [tc alloc];
+    SEL initSel = NSSelectorFromString(@"initWithTime:frameDuration:dropFrame:");
+    if (![obj respondsToSelector:initSel]) return nil;
+    CMTime t = CMTimeMakeWithSeconds(sec, 1000);
+    return ((id (*)(id, SEL, CMTime, CMTime, BOOL))objc_msgSend)(obj, initSel, t, frameDur, NO);
+}
+
+static void EAVideoShowSharePanel(id self, SEL _cmd, id sources, id dest, id destURL, id parentWindow) {
+    EALog(@"[video] showSharePanel sources=%@ dest=%@ srcURL=%@", sources ? @([(NSArray *)sources count]) : @"nil", NSStringFromClass([dest class]), destURL);
+    @try {
+        id firstSource = [(NSArray *)sources firstObject];
+        if (sEAVideoUseInOut && firstSource) {
+            @try {
+                id target = firstSource;
+                if (![target respondsToSelector:NSSelectorFromString(@"setInPoint:outPoint:")] && [target respondsToSelector:@selector(mutableCopy)]) {
+                    target = [target mutableCopy];
+                }
+                if ([target respondsToSelector:NSSelectorFromString(@"setInPoint:outPoint:")]) {
+                    double a = sEAVideoInSec;
+                    double b = sEAVideoOutSec - sEAVideoFrameSec;
+                    if (b < a) b = a;
+                    CMTime fd = CMTimeMakeWithSeconds(sEAVideoFrameSec, 1000);
+                    id tcIn = EAMakeTimecode(a, fd);
+                    id tcOut = EAMakeTimecode(b, fd);
+                    if (tcIn && tcOut) {
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(target, NSSelectorFromString(@"setInPoint:outPoint:"), tcIn, tcOut);
+                        EALog(@"[video] source in/out set %.3f - %.3f (frame %.4f)", a, b, sEAVideoFrameSec);
+                    }
+                    if (target != firstSource) {
+                        NSMutableArray *mod = [(NSArray *)sources mutableCopy];
+                        mod[0] = target;
+                        sources = mod;
+                    }
+                } else {
+                    EALog(@"[video] source cannot set in/out");
+                }
+            } @catch (id e) {
+                EALog(@"[video] set in/out exception: %@", EAStrTrunc(e, 200) ?: @"");
+            }
+        }
+        BOOL isConsumer = ((BOOL (*)(id, SEL))objc_msgSend)(objc_getClass("Flexo"), NSSelectorFromString(@"isConsumerUI"));
+        Class panelClass = isConsumer ? objc_getClass("FFConsumerSharePanel") : objc_getClass("FFSharePanel");
+        if (!panelClass) panelClass = objc_getClass("FFBaseSharePanel");
+        if (!panelClass) { EALog(@"[video] no share panel class"); return; }
+        void *rawError = NULL;
+        id panel = nil;
+        if (isConsumer) {
+            panel = ((id (*)(id, SEL, id, id, void **))objc_msgSend)((id)panelClass,
+                NSSelectorFromString(@"sharePanelWithSource:destination:error:"), firstSource, dest, &rawError);
+        } else {
+            panel = ((id (*)(id, SEL, id, id, void **))objc_msgSend)((id)panelClass,
+                NSSelectorFromString(@"sharePanelWithSources:destination:error:"), @[firstSource], dest, &rawError);
+        }
+        if (!panel) {
+            id err = rawError ? (__bridge id)rawError : nil;
+            EALog(@"[video] panel creation failed: %@", err ? EAStrTrunc(err, 200) : @"nil");
+            return;
+        }
+        NSURL *folderURL = [NSURL fileURLWithPath:sEAVideoFolder];
+        SEL setURLSel = NSSelectorFromString(@"setDestinationURL:");
+        if ([panel respondsToSelector:setURLSel]) ((void (*)(id, SEL, id))objc_msgSend)(panel, setURLSel, folderURL);
+        SEL setDelegateSel = NSSelectorFromString(@"setDelegate:");
+        if ([panel respondsToSelector:setDelegateSel]) ((void (*)(id, SEL, id))objc_msgSend)(panel, setDelegateSel, self);
+        NSArray *batches = EAMsg(panel, "batches");
+        NSURL *fileURL = sEAVideoFileURL;
+        if ([batches isKindOfClass:[NSArray class]]) {
+            for (id batch in batches) {
+                id jobs = EAMsg(batch, "jobs");
+                if (![jobs isKindOfClass:[NSArray class]]) continue;
+                for (id job in (NSArray *)jobs) {
+                    id targets = EAMsg(job, "targets");
+                    if (![targets isKindOfClass:[NSArray class]]) continue;
+                    for (id target in (NSArray *)targets) {
+                        if ([target respondsToSelector:setURLSel]) ((void (*)(id, SEL, id))objc_msgSend)(target, setURLSel, fileURL);
+                    }
+                }
+            }
+        }
+        SEL queueSel = NSSelectorFromString(@"queueShareOperationsForBatches:addToTheater:");
+        if ([self respondsToSelector:queueSel]) {
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(self, queueSel, batches, NO);
+            EALog(@"[video] queued %lu batch(es)", (unsigned long)(batches ? [(NSArray *)batches count] : 0));
+        } else {
+            EALog(@"[video] exporter has no queue method");
+        }
+    } @catch (id e) {
+        EALog(@"[video] showSharePanel exception: %@", EAStrTrunc(e, 200) ?: @"");
+    }
+}
+
+// Must be called on main thread. Starts FCP's native share export for the chosen destination.
+static NSDictionary *EAVideoStartQueue(NSString *folder, NSURL *fileURL, NSString *preset, BOOL useInOut, double inSec, double outSec) {
+    if (![NSThread isMainThread]) return @{@"error": @"video start must be on main thread"};
+    id dest = EAFindShareDestinationNamed(preset);
+    if (!dest) return @{@"error": [NSString stringWithFormat:@"Export preset not found: %@", preset]};
+    id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
+    id tl = getTL ? getTL() : nil;
+    if (!tl) return @{@"error": @"No open timeline in Final Cut Pro."};
+    id helper = EAMsg(tl, "shareHelper");
+    if (!helper) return @{@"error": @"Share helper unavailable."};
+    double frameSec = 0.04;
+    @try {
+        id seq = EAMsg(tl, "sequence");
+        CMTime fd;
+        if (EAFetchTime(seq, "frameDuration", &fd) && fd.value > 0) {
+            double f = (double)fd.timescale / (double)fd.value;
+            if (isfinite(f) && f > 1.0 && f < 240.0) frameSec = 1.0 / f;
+        }
+    } @catch (id e) {}
+    sEAVideoUseInOut = useInOut;
+    sEAVideoInSec = inSec;
+    sEAVideoOutSec = outSec;
+    sEAVideoFrameSec = frameSec;
+    Class exporterClass = objc_getClass("FFSequenceExporter");
+    SEL showSel = NSSelectorFromString(@"showSharePanelWithSources:destination:destinationURL:parentWindow:");
+    Method origMethod = exporterClass ? class_getInstanceMethod(exporterClass, showSel) : NULL;
+    if (!origMethod) return @{@"error": @"Sequence exporter unavailable."};
+
+    SEL actionSel = NSSelectorFromString(@"action");
+    SEL setActionSel = NSSelectorFromString(@"setAction:");
+    id origAction = [dest respondsToSelector:actionSel] ? EAMsg(dest, "action") : nil;
+    BOOL hasInOutProp = EAResp(dest, "exportInOutRangeOnly") && EAResp(dest, "setExportInOutRangeOnly:");
+    BOOL origInOut = hasInOutProp ? EABool(dest, "exportInOutRangeOnly") : NO;
+
+    sEAVideoFolder = [folder copy];
+    sEAVideoFileURL = fileURL;
+    sEAVideoOrigShow = method_getImplementation(origMethod);
+    method_setImplementation(origMethod, (IMP)EAVideoShowSharePanel);
+    sEAVideoSwizzleActive = YES;
+    @try {
+        if ([dest respondsToSelector:setActionSel]) ((void (*)(id, SEL, id))objc_msgSend)(dest, setActionSel, nil);
+        if (hasInOutProp) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(dest, NSSelectorFromString(@"setExportInOutRangeOnly:"), useInOut ? YES : NO);
+        }
+        SEL shareSel = NSSelectorFromString(@"_shareToDestination:isDefault:");
+        SEL shareSel2 = NSSelectorFromString(@"shareToDestination:");
+        if ([helper respondsToSelector:shareSel]) {
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, shareSel, dest, NO);
+        } else if ([helper respondsToSelector:shareSel2]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(helper, shareSel2, dest);
+        } else {
+            return @{@"error": @"Share destination entry point not available."};
+        }
+        return @{@"status": @"queued"};
+    } @catch (id e) {
+        EALog(@"[video] start exception: %@", EAStrTrunc(e, 300) ?: @"");
+        return @{@"error": [NSString stringWithFormat:@"Video export failed to start: %@", EAStrTrunc(e, 200) ?: @"exception"]};
+    } @finally {
+        if (sEAVideoSwizzleActive && sEAVideoOrigShow) {
+            method_setImplementation(origMethod, sEAVideoOrigShow);
+            sEAVideoSwizzleActive = NO;
+            sEAVideoOrigShow = NULL;
+        }
+        if ([dest respondsToSelector:setActionSel] && origAction) ((void (*)(id, SEL, id))objc_msgSend)(dest, setActionSel, origAction);
+        if (hasInOutProp) ((void (*)(id, SEL, BOOL))objc_msgSend)(dest, NSSelectorFromString(@"setExportInOutRangeOnly:"), origInOut);
+        sEAVideoUseInOut = NO;
+        sEAVideoInSec = 0;
+        sEAVideoOutSec = 0;
+    }
+}
+
+static NSDictionary *EAVideoExportBlocking(NSString *aafPath, NSString *preset, BOOL useInOut, double inSec, double outSec, void (^progress)(NSString *)) {
+    if (!preset.length) preset = @"MP4 Mail";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *folder = [aafPath stringByDeletingLastPathComponent];
+    NSString *base = [[aafPath lastPathComponent] stringByDeletingPathExtension];
+    if (!base.length) base = @"Timeline";
+    NSString *ext = EAVideoExtensionForPreset(preset);
+    NSString *videoPath = [folder stringByAppendingPathComponent:[base stringByAppendingPathExtension:ext]];
+    if ([fm fileExistsAtPath:videoPath]) {
+        NSInteger idx = 2;
+        while (YES) {
+            NSString *cand = [folder stringByAppendingPathComponent:[[NSString stringWithFormat:@"%@ %ld", base, (long)idx] stringByAppendingPathExtension:ext]];
+            if (![fm fileExistsAtPath:cand]) { videoPath = cand; break; }
+            idx++;
+        }
+    }
+    EALog(@"[video] export preset=%@ inout=%d path=%@", preset, useInOut, videoPath);
+
+    __block NSDictionary *startRes = nil;
+    void (^startBlock)(void) = ^{
+        startRes = EAVideoStartQueue(folder, [NSURL fileURLWithPath:videoPath], preset, useInOut, inSec, outSec);
+    };
+    if ([NSThread isMainThread]) startBlock(); else dispatch_sync(dispatch_get_main_queue(), startBlock);
+    if (startRes[@"error"]) {
+        return @{@"video_error": startRes[@"error"], @"video_preset": preset, @"video_path": videoPath};
+    }
+
+    NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval deadline = t0 + 1800.0;
+    NSTimeInterval lastProgress = 0;
+    long long lastSize = -1;
+    NSTimeInterval stableSince = 0;
+    long long finalSize = 0;
+    NSString *tmpPrefix = [videoPath.lastPathComponent stringByAppendingString:@".sb-"];
+    while (CFAbsoluteTimeGetCurrent() < deadline) {
+        @autoreleasepool {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:videoPath error:nil];
+            long long sz = attrs ? (long long)[attrs fileSize] : 0;
+            BOOL tempExists = NO;
+            for (NSString *it in [fm contentsOfDirectoryAtPath:folder error:nil]) {
+                if ([it hasPrefix:tmpPrefix]) { tempExists = YES; break; }
+            }
+            NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+            if (sz > 0 && !tempExists) {
+                if (lastSize == sz) {
+                    if (stableSince == 0) stableSince = now;
+                    if (now - stableSince >= 0.6) { finalSize = sz; break; }
+                } else {
+                    lastSize = sz;
+                    stableSince = 0;
+                }
+            } else {
+                lastSize = -1;
+                stableSince = 0;
+            }
+            if (progress && now - lastProgress >= 1.0) {
+                lastProgress = now;
+                progress([NSString stringWithFormat:@"Rendering video (%@)... %.0f s", preset, now - t0]);
+            }
+        }
+        [NSThread sleepForTimeInterval:0.5];
+    }
+    if (finalSize <= 0) {
+        EALog(@"[video] timeout or missing output: %@", videoPath);
+        return @{@"video_error": [NSString stringWithFormat:@"Video render did not finish: %@", videoPath], @"video_preset": preset, @"video_path": videoPath};
+    }
+    EALog(@"[video] done path=%@ size=%lld bytes in %.1f s", videoPath, finalSize, CFAbsoluteTimeGetCurrent() - t0);
+    return @{@"video_path": videoPath, @"video_size_bytes": @(finalSize), @"video_preset": preset, @"video_used_inout": @(useInOut)};
+}
+
+static NSDictionary *EAExportBlockingFull(NSString *aafPath, NSInteger handlesFrames, BOOL skipSilent, BOOL embedAudio,
+                                         BOOL useInOut, BOOL renderVideo, NSString *videoPreset, void (^progress)(NSString *)) {
+    aafPath = EAMimeExtensionForPath(aafPath);
+    NSString *audioDir = EAAudioDirForAAF(aafPath);
+    if (videoPreset.length == 0) videoPreset = @"MP4 Mail";
+
+    __block BOOL hasRange = NO;
+    __block double rangeIn = 0, rangeOut = 0;
+    if (useInOut) {
+        void (^rr)(void) = ^{ hasRange = EAReadInOutRangeSeconds(&rangeIn, &rangeOut); };
+        if ([NSThread isMainThread]) rr(); else dispatch_sync(dispatch_get_main_queue(), rr);
+        if (!hasRange) return @{@"error": @"Use In-Out range is checked, but no In-Out range is marked on the active timeline."};
+    }
+
+    __block NSDictionary *manifest = nil;
+    void (^build)(void) = ^{ manifest = EABuildManifest(handlesFrames, aafPath, audioDir, skipSilent, embedAudio, useInOut, rangeIn, rangeOut); };
+    if ([NSThread isMainThread]) build(); else dispatch_sync(dispatch_get_main_queue(), build);
+    if (manifest[@"error"]) return manifest;
+
+    if (progress) progress(@"Rendering WAV from source media and building AAF...");
+    NSDictionary *res = EARunManifestHelper(manifest, aafPath);
+    if (!res || res[@"error"]) return res;
+
+    if (renderVideo) {
+        if (progress) progress([NSString stringWithFormat:@"Rendering video (%@)...", videoPreset]);
+        NSDictionary *vr = EAVideoExportBlocking(aafPath, videoPreset, useInOut, rangeIn, rangeOut, progress);
+        NSMutableDictionary *merged = [res mutableCopy];
+        if ([vr isKindOfClass:[NSDictionary class]]) [merged addEntriesFromDictionary:vr];
+        res = merged;
+    }
+    return res;
+}
+
 #pragma mark - RPC registration
 
 typedef NSDictionary *(^EAHandler)(NSDictionary *params);
@@ -840,8 +1256,17 @@ static void EARegisterRPC(void) {
                     NSInteger handles = [p[@"handles_frames"] respondsToSelector:@selector(integerValue)] ? [p[@"handles_frames"] integerValue] : 15;
                     BOOL skipSilent = p[@"skip_silent"] ? [p[@"skip_silent"] boolValue] : YES;
                     BOOL embedAudio = p[@"embed_audio"] ? [p[@"embed_audio"] boolValue] : YES;
+                    BOOL useInOut = p[@"use_inout"] ? [p[@"use_inout"] boolValue] : NO;
+                    double inSec = 0, outSec = 0;
+                    if (useInOut) {
+                        __block BOOL hasR = NO;
+                        __block double ri = 0, ro = 0;
+                        void (^rr)(void) = ^{ hasR = EAReadInOutRangeSeconds(&ri, &ro); };
+                        if ([NSThread isMainThread]) rr(); else dispatch_sync(dispatch_get_main_queue(), rr);
+                        useInOut = hasR; inSec = ri; outSec = ro;
+                    }
                     __block NSDictionary *m = nil;
-                    void (^b)(void) = ^{ m = EABuildManifest(handles, p[@"aaf_path"] ?: @"/tmp/Timeline.aaf", p[@"audio_dir"] ?: @"/tmp/Timeline Audio", skipSilent, embedAudio); };
+                    void (^b)(void) = ^{ m = EABuildManifest(handles, p[@"aaf_path"] ?: @"/tmp/Timeline.aaf", p[@"audio_dir"] ?: @"/tmp/Timeline Audio", skipSilent, embedAudio, useInOut, inSec, outSec); };
                     if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
                     m = m ?: @{@"error": @"no manifest"};
                     if ([NSJSONSerialization isValidJSONObject:m]) return m;
@@ -860,18 +1285,46 @@ static void EARegisterRPC(void) {
                     NSInteger handles = [p[@"handles_frames"] respondsToSelector:@selector(integerValue)] ? [p[@"handles_frames"] integerValue] : 15;
                     BOOL skipSilent = p[@"skip_silent"] ? [p[@"skip_silent"] boolValue] : YES;
                     BOOL embedAudio = p[@"embed_audio"] ? [p[@"embed_audio"] boolValue] : YES;
+                    BOOL useInOut = p[@"use_inout"] ? [p[@"use_inout"] boolValue] : NO;
+                    BOOL renderVideo = p[@"render_video"] ? [p[@"render_video"] boolValue] : NO;
+                    NSString *videoPreset = [p[@"video_preset"] isKindOfClass:[NSString class]] && [(NSString *)p[@"video_preset"] length] ? p[@"video_preset"] : @"MP4 Mail";
                     NSDictionary *r = nil;
                     if ([NSThread isMainThread]) {
                         // Avoid blocking main with a child process: run helper on a global queue and wait.
                         __block NSDictionary *rr = nil;
-                        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ rr = EAExportBlocking(aafPath, handles, skipSilent, embedAudio); });
+                        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ rr = EAExportBlockingFull(aafPath, handles, skipSilent, embedAudio, useInOut, renderVideo, videoPreset, nil); });
                         r = rr;
                     } else {
-                        r = EAExportBlocking(aafPath, handles, skipSilent, embedAudio);
+                        r = EAExportBlockingFull(aafPath, handles, skipSilent, embedAudio, useInOut, renderVideo, videoPreset, nil);
                     }
                     return r ?: @{@"error": @"no result"};
                 } @catch (id e) { return @{@"error": EAStrTrunc(e, 200) ?: @"exception"}; }
             }, @{ @"description": @"Export active timeline audio as AAF (params: aaf_path or output_dir/filename; handles_frames)" });
+            reg(@"exportaaf.video", ^NSDictionary *(NSDictionary *p) {
+                @try {
+                    if ([NSThread isMainThread]) return @{@"error": @"exportaaf.video must not run on the main thread"};
+                    NSString *aafPath = p[@"aaf_path"];
+                    if (![aafPath isKindOfClass:[NSString class]] || !aafPath.length) {
+                        NSString *dir = p[@"output_dir"];
+                        if (![dir isKindOfClass:[NSString class]] || !dir.length) return @{@"error": @"aaf_path or output_dir required"};
+                        NSString *fn = [p[@"filename"] isKindOfClass:[NSString class]] ? p[@"filename"] : @"Timeline.aaf";
+                        aafPath = [dir stringByAppendingPathComponent:fn];
+                    }
+                    aafPath = EAMimeExtensionForPath(aafPath);
+                    NSString *preset = [p[@"preset"] isKindOfClass:[NSString class]] && [(NSString *)p[@"preset"] length] ? p[@"preset"] : @"MP4 Mail";
+                    BOOL useInOut = p[@"use_inout"] ? [p[@"use_inout"] boolValue] : NO;
+                    double ri = 0, ro = 0;
+                    if (useInOut) {
+                        __block BOOL hasR = NO; __block double a = 0, b = 0;
+                        void (^rr)(void) = ^{ hasR = EAReadInOutRangeSeconds(&a, &b); };
+                        dispatch_sync(dispatch_get_main_queue(), rr);
+                        if (!hasR) return @{@"error": @"No In-Out range marked on the active timeline."};
+                        ri = a; ro = b;
+                    }
+                    NSDictionary *r = EAVideoExportBlocking(aafPath, preset, useInOut, ri, ro, nil);
+                    return r ?: @{@"error": @"no video result"};
+                } @catch (id e) { return @{@"error": EAStrTrunc(e, 200) ?: @"exception"}; }
+            }, @{ @"description": @"Debug: render video with an FCP share preset (params: aaf_path/output_dir, preset, use_inout)" });
             reg(@"exportaaf.selected", ^NSDictionary *(NSDictionary *p) {
                 __block NSDictionary *out = nil;
                 void (^b)(void) = ^{
@@ -919,7 +1372,7 @@ static void EARegisterRPC(void) {
 - (void)menuAction:(id)sender;
 - (void)runInteractive;
 - (void)runBatchInteractive:(NSArray *)projects;
-- (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio;
+- (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio useInOut:(BOOL)useInOut renderVideo:(BOOL)renderVideo videoPreset:(NSString *)videoPreset;
 - (void)startBatchToDir:(NSString *)outputDir projects:(NSArray *)projects handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio;
 @end
 
@@ -977,6 +1430,11 @@ static void EAShowResultAlert(NSDictionary *res, NSString *aafPath) {
     else [info appendFormat:@"File: %@\n", outPath];
     if ([res[@"embedded"] boolValue]) [info appendFormat:@"Audio: embedded PCM in AAF\n"];
     else [info appendFormat:@"Audio: %@\n", res[@"audio_dir"] ?: @""];
+    if (res[@"video_path"] && res[@"video_size_bytes"]) {
+        [info appendFormat:@"Video: %@ (%.2f MB%@)\n", res[@"video_path"], [res[@"video_size_bytes"] doubleValue] / 1048576.0,
+            res[@"video_preset"] ? [NSString stringWithFormat:@", %@", res[@"video_preset"]] : @""];
+    }
+    if (res[@"video_error"]) [info appendFormat:@"Video error: %@\n", res[@"video_error"]];
     NSArray *tracks = res[@"tracks"];
     if ([tracks isKindOfClass:[NSArray class]]) {
         NSMutableArray *names = [NSMutableArray array];
@@ -1123,25 +1581,50 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
         if ([sp runModal] != NSModalResponseOK || !sp.URL) return;
         NSString *aafPath = EAMimeExtensionForPath(sp.URL.path);
 
+        double rangeIn = 0, rangeOut = 0;
+        BOOL hasRange = EAReadInOutRangeSeconds(&rangeIn, &rangeOut);
+        NSArray<NSString *> *videoPresets = EAVideoPresetNames();
+        if (!videoPresets.count) videoPresets = @[@"MP4 Mail"];
+
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Export AAF";
         alert.informativeText = [NSString stringWithFormat:@"Timeline: %@\nFormat: WAV 48 kHz / 24-bit, mono/stereo as in source.\nTracks by role (Dialogue, VO, Effects ...); overlaps go onto additional tracks. Clean clips only, no effects; handles are cut from the source media.", seqName];
-        NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 100)];
+        NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 232)];
         NSTextField *lbl = [NSTextField labelWithString:@"Handles, frames:"];
-        lbl.frame = NSMakeRect(0, 74, 140, 20);
-        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 71, 80, 24)];
+        lbl.frame = NSMakeRect(0, 204, 140, 20);
+        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(146, 201, 80, 24)];
         field.stringValue = @"15";
         NSButton *chkSilent = [NSButton checkboxWithTitle:@"Skip silent clips (below -80 dBFS)" target:nil action:nil];
-        chkSilent.frame = NSMakeRect(0, 46, 440, 20);
+        chkSilent.frame = NSMakeRect(0, 176, 440, 20);
         chkSilent.state = NSControlStateValueOn;
         NSButton *chkEmbed = [NSButton checkboxWithTitle:@"Embed audio in AAF (single file)" target:nil action:nil];
-        chkEmbed.frame = NSMakeRect(0, 22, 440, 20);
+        chkEmbed.frame = NSMakeRect(0, 152, 440, 20);
         chkEmbed.state = NSControlStateValueOn;
-        NSTextField *lbl2 = [NSTextField labelWithString:@"0-250; clamped to source file edges. Unchecked embed: AAF links WAVs from a sibling folder."];
-        lbl2.frame = NSMakeRect(0, 0, 440, 18);
+        NSString *rangeTitle = hasRange
+            ? [NSString stringWithFormat:@"Use In-Out range (%.2f - %.2f s, %.2f s)", rangeIn, rangeOut, rangeOut - rangeIn]
+            : @"Use In-Out range (no In-Out range marked)";
+        NSButton *chkRange = [NSButton checkboxWithTitle:rangeTitle target:nil action:nil];
+        chkRange.frame = NSMakeRect(0, 128, 440, 20);
+        chkRange.state = hasRange ? NSControlStateValueOn : NSControlStateValueOff;
+        chkRange.enabled = hasRange;
+        NSButton *chkVideo = [NSButton checkboxWithTitle:@"Render video alongside AAF" target:nil action:nil];
+        chkVideo.frame = NSMakeRect(0, 104, 440, 20);
+        chkVideo.state = NSControlStateValueOn;
+        NSTextField *lblPreset = [NSTextField labelWithString:@"Video preset:"];
+        lblPreset.frame = NSMakeRect(0, 77, 100, 20);
+        NSPopUpButton *popPreset = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(104, 72, 320, 28) pullsDown:NO];
+        [popPreset addItemsWithTitles:videoPresets];
+        NSInteger presetIdx = [videoPresets indexOfObject:@"MP4 Mail"];
+        if (presetIdx != NSNotFound) [popPreset selectItemAtIndex:presetIdx];
+        else if (videoPresets.count) [popPreset selectItemAtIndex:0];
+        NSTextField *lbl2 = [NSTextField labelWithString:@"Handles 0-250; clamped to source file edges. Video is saved next to the AAF with the same name. Unchecked embed: AAF links WAVs from a sibling folder."];
+        lbl2.frame = NSMakeRect(0, 28, 440, 36);
+        lbl2.maximumNumberOfLines = 2;
+        lbl2.lineBreakMode = NSLineBreakByWordWrapping;
         lbl2.font = [NSFont systemFontOfSize:11];
         lbl2.textColor = [NSColor secondaryLabelColor];
-        [acc addSubview:lbl]; [acc addSubview:field]; [acc addSubview:chkSilent]; [acc addSubview:chkEmbed]; [acc addSubview:lbl2];
+        [acc addSubview:lbl]; [acc addSubview:field]; [acc addSubview:chkSilent]; [acc addSubview:chkEmbed];
+        [acc addSubview:chkRange]; [acc addSubview:chkVideo]; [acc addSubview:lblPreset]; [acc addSubview:popPreset]; [acc addSubview:lbl2];
         alert.accessoryView = acc;
         [alert addButtonWithTitle:@"Export"];
         [alert addButtonWithTitle:@"Cancel"];
@@ -1152,7 +1635,10 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
         if (frames > 250) frames = 250;
         BOOL skipSilent = (chkSilent.state == NSControlStateValueOn);
         BOOL embedAudio = (chkEmbed.state == NSControlStateValueOn);
-        [self startExportToPath:aafPath handles:frames skipSilent:skipSilent embedAudio:embedAudio];
+        BOOL useInOut = (chkRange.enabled && chkRange.state == NSControlStateValueOn);
+        BOOL renderVideo = (chkVideo.state == NSControlStateValueOn);
+        NSString *videoPreset = popPreset.titleOfSelectedItem ?: @"MP4 Mail";
+        [self startExportToPath:aafPath handles:frames skipSilent:skipSilent embedAudio:embedAudio useInOut:useInOut renderVideo:renderVideo videoPreset:videoPreset];
     } @catch (NSException *e) {
         EALog(@"runInteractive exception: %@", e);
         EAShowResultAlert(@{@"error": [NSString stringWithFormat:@"Dialog error: %@", e.reason ?: @"exception"]}, nil);
@@ -1205,10 +1691,12 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
     });
 }
 
-- (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio {
+- (void)startExportToPath:(NSString *)aafPath handles:(NSInteger)frames skipSilent:(BOOL)skipSilent embedAudio:(BOOL)embedAudio useInOut:(BOOL)useInOut renderVideo:(BOOL)renderVideo videoPreset:(NSString *)videoPreset {
     EAShowProgress(@"Rendering WAV from source media and building AAF...");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *res = EAExportBlocking(aafPath, frames, skipSilent, embedAudio);
+        NSDictionary *res = EAExportBlockingFull(aafPath, frames, skipSilent, embedAudio, useInOut, renderVideo, videoPreset, ^(NSString *text) {
+            EAShowProgress(text);
+        });
         EAHideProgress();
         EAShowResultAlert(res, aafPath);
     });
