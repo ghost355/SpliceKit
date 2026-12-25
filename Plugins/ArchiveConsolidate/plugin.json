@@ -1,0 +1,10 @@
+{
+  "id": "com.pavel.archive-consolidate",
+  "name": "Archive Consolidate",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Archive the active timeline: FCPXML + Media folder. Clips are transcoded with handles (ProRes 422 Proxy/422/422 HQ or H.264, AAC or PCM); alpha/Titles/GFX/stills are copied whole; transitions get extra transition handle.",
+  "entry": {
+    "native": "ArchiveConsolidate.dylib"
+  }
+}
