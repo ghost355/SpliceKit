@@ -194,50 +194,77 @@ static void DOSchedulePoll(NSDictionary *pending, int attempt) {
 
 static void DOPollTask(NSDictionary *pending, int attempt) {
     @try {
-        id task = pending[@"task"];
-        if (!task) return;
-        BOOL cancelled = DOBool(task, "isCancelled");
-        id err = DOMsg(task, "error");
-        if (cancelled || err) {
-            DOLog(@"duplicate task ended cancelled=%d error=%@", (int)cancelled, DOStr(err, 160) ?: @"nil");
-            return;
-        }
-        if (!DOBool(task, "isFinished")) {
-            if (attempt < 150) DOSchedulePoll(pending, attempt + 1);
-            else DOLog(@"duplicate task timeout");
-            return;
-        }
         NSArray *now = DOProjects(pending[@"lib"]);
-        if (!now) { DOSchedulePoll(pending, attempt + 1); return; }
+        if (!now) { if (attempt < 120) DOSchedulePoll(pending, attempt + 1); return; }
         NSSet *beforeKeys = pending[@"keys"];
         NSMutableArray *fresh = [NSMutableArray array];
         for (id pr in now) {
             NSString *k = DOProjectKey(pr);
             if (k.length && ![beforeKeys containsObject:k]) [fresh addObject:pr];
         }
-        if (!fresh.count) {
-            if (attempt < 25) { DOSchedulePoll(pending, attempt + 1); return; }
-            DOLog(@"duplicate finished but no new project found (attempts=%d)", attempt);
-            return;
+        if (fresh.count) {
+            NSMutableDictionary *p = (NSMutableDictionary *)pending;
+            if (!p[@"freshSince"]) p[@"freshSince"] = @(attempt);
+            BOOL finished = [p[@"finished"] boolValue];
+            int since = attempt - [p[@"freshSince"] intValue];
+            if (finished || since >= 8) {
+                DOLoadConfig();
+                if (!gEnabled) { DOLog(@"duplicate finished but option is off; not opening"); return; }
+                id target = fresh.firstObject;
+                id seq = DOMsg(target, "sequence");
+                if (!seq) { DOLog(@"new project has no sequence"); return; }
+                NSString *name = DOStr(DOMsg(seq, "displayName"), 200) ?: @"Duplicate";
+                id app = [NSApplication sharedApplication];
+                id ec = DOMsg([app delegate], "activeEditorContainer");
+                SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
+                if (!ec || ![ec respondsToSelector:loadSel]) { DOLog(@"cannot open '%@': no loadEditorForSequence:", name); return; }
+                ((void (*)(id, SEL, id))objc_msgSend)(ec, loadSel, seq);
+                DOLog(@"opened duplicate '%@' (new projects=%lu, finishedFlag=%d, wait=%d)", name, (unsigned long)fresh.count, (int)finished, since);
+                return;
+            }
         }
-        DOLoadConfig();
-        if (!gEnabled) { DOLog(@"duplicate finished but option is off; not opening"); return; }
-        id target = fresh.firstObject;
-        id seq = DOMsg(target, "sequence");
-        if (!seq) { DOLog(@"new project has no sequence"); return; }
-        NSString *name = DOStr(DOMsg(seq, "displayName"), 200) ?: @"Duplicate";
-        id app = [NSApplication sharedApplication];
-        id ec = DOMsg([app delegate], "activeEditorContainer");
-        SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
-        if (!ec || ![ec respondsToSelector:loadSel]) {
-            DOLog(@"cannot open '%@': no loadEditorForSequence:", name);
-            return;
-        }
-        ((void (*)(id, SEL, id))objc_msgSend)(ec, loadSel, seq);
-        DOLog(@"opened duplicate '%@' (new projects=%lu)", name, (unsigned long)fresh.count);
+        if (attempt < 120) DOSchedulePoll(pending, attempt + 1);
+        else DOLog(@"duplicate poll timeout (no finished flag, fresh=%lu)", (unsigned long)fresh.count);
     } @catch (id e) {
         DOLog(@"poll exception: %@", e);
     }
+}
+
+// FFLibraryTask has no NSOperation style isFinished/isCancelled in FCP 13;
+// it finishes via -finish: (and cancels via -taskWasCancelled:queuedRequests:).
+static void (*gOrigFinish)(id, SEL, id) = NULL;
+static BOOL gFinishHooked = NO;
+static void DOHookFinish(id self, SEL _cmd, id arg) {
+    if (gOrigFinish) gOrigFinish(self, _cmd, arg);
+    @try {
+        NSValue *ptr = [NSValue valueWithPointer:(__bridge void *)self];
+        for (NSMutableDictionary *p in gPending) {
+            if ([p[@"taskPtr"] isEqual:ptr]) {
+                p[@"finished"] = @YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    DOPollTask(p, 0);
+                });
+                DOLog(@"duplicate task finish: observed");
+                break;
+            }
+        }
+    } @catch (id e) { DOLog(@"finish hook exception: %@", e); }
+}
+static void DOInstallFinishHook(void) {
+    if (gFinishHooked) return;
+    @try {
+        Class c = objc_getClass("FFLibraryTask");
+        if (!c) return;
+        SEL sel = NSSelectorFromString(@"finish:");
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) return;
+        IMP cur = method_getImplementation(m);
+        if (cur == (IMP)DOHookFinish) { gFinishHooked = YES; return; }
+        gOrigFinish = (void (*)(id, SEL, id))cur;
+        method_setImplementation(m, (IMP)DOHookFinish);
+        gFinishHooked = YES;
+        DOLog(@"finish hook installed");
+    } @catch (id e) { DOLog(@"finish hook install exception: %@", e); }
 }
 
 static void DOTrackTask(id task, NSDictionary *capture) {
@@ -246,6 +273,7 @@ static void DOTrackTask(id task, NSDictionary *capture) {
         if (!gPending) gPending = [NSMutableArray array];
         NSMutableDictionary *p = [NSMutableDictionary dictionary];
         p[@"task"] = task;
+        p[@"taskPtr"] = [NSValue valueWithPointer:(__bridge void *)task];
         p[@"lib"] = capture[@"lib"];
         p[@"keys"] = capture[@"keys"];
         [gPending addObject:p];
@@ -264,14 +292,15 @@ static id DOHookPrepareMove(id self, SEL _cmd, id move, id to, id options, BOOL 
     }
     id task = gOrigPrepareMove(self, _cmd, move, to, options, copy, isSnapshot, moveLibrary, err);
     if (task && capture) {
-        DOLog(@"prepareMove copy=1 isSnapshot=0 moveLibrary=0 task=%@ captured=1", DOStr(task, 80) ?: @"");
+        id lib = capture[@"lib"];
+        DOLog(@"prepareMove copy=1 isSnapshot=0 moveLibrary=0 task=%@ lib=%@ before=%lu", DOStr(task, 120) ?: @"", DOStr(DOMsg(lib, "displayName"), 120) ?: @"?", (unsigned long)[(NSSet *)capture[@"keys"] count]);
         DOTrackTask(task, capture);
     }
     return task;
 }
 
 static BOOL DOInstallHook(void) {
-    if (gHooked) return YES;
+    if (gHooked) { DOInstallFinishHook(); return YES; }
     @try {
         Class c = objc_getClass("FFLibraryTask");
         if (!c) return NO;
@@ -284,6 +313,7 @@ static BOOL DOInstallHook(void) {
         method_setImplementation(m, (IMP)DOHookPrepareMove);
         gHooked = YES;
         DOLog(@"prepareMove hook installed");
+        DOInstallFinishHook();
         return YES;
     } @catch (id e) { DOLog(@"hook install exception: %@", e); return NO; }
 }
