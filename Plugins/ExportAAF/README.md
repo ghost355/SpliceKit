@@ -52,7 +52,7 @@ Native plugin id `com.pavel.export-aaf`, built for Apple silicon (`arm64`, macOS
 
 - Video is rendered by FCP's native Share pipeline using the selected destination/preset; `MP4 Mail` is the bundled Compressor preset (`~/Library/Group Containers/PTN9T2S29T.com.apple.videoProApps/Library/Application Support/Compressor/Settings/MP4 Mail.compressorsetting`: MPEG-4, H.264 avc1, AAC 128 kbps, 48 kHz stereo). No separate Compressor app is launched; FCP writes the file directly.
 - Video is async-rendered by FCP and the plugin waits for the final file (temp `.sb-*` gone, size stable); timeout is 30 min. Video failure does not discard a successfully built AAF — it is shown as `Video error`.
-- Video/In-Out options apply to the **active timeline** (single export). Browser-selected batch export keeps the previous audio-only behavior.
+- Video/In-Out options apply to the **active timeline** (single export). If exactly one project is selected in the browser and it is the active timeline, the normal active-timeline dialog is used (with In-Out and video options), not the batch dialog. Browser-selected batch export of multiple/other projects keeps the previous audio-only behavior.
 - In-Out is read from `FFProTimelineView.inOutTimeRange` (marked with I/O in FCP). Unchecked always exports the full timeline, even if marks exist.
 
 ## Known limitations (v1)

@@ -1554,10 +1554,6 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
 - (void)runInteractive {
     @try {
         NSArray *selectedProjects = EABrowserSelectedProjects();
-        if (selectedProjects.count > 0) {
-            [self runBatchInteractive:selectedProjects];
-            return;
-        }
         id (*getTL)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
         id tl = getTL ? getTL() : nil;
         id seq = tl ? EAMsg(tl, "sequence") : nil;
@@ -1565,7 +1561,22 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
             EAShowResultAlert(@{@"error": @"No open timeline in Final Cut Pro."}, nil);
             return;
         }
-        NSString *seqName = EAStrTrunc(EAMsg(seq, "displayName"), 120) ?: @"Timeline";
+        NSString *activeSeqName = EAStrTrunc(EAMsg(seq, "displayName"), 200) ?: @"";
+        // A single browser selection that is also the active timeline is the
+        // normal "active timeline" export, not a batch: show the full dialog
+        // with In-Out range and video options.
+        if (selectedProjects.count == 1 && activeSeqName.length) {
+            id only = selectedProjects.firstObject;
+            NSString *selName = [only isKindOfClass:[NSDictionary class]] ? only[@"name"] : EAStrTrunc(EAMsg(only, "displayName"), 200);
+            if ([selName isKindOfClass:[NSString class]] && [selName isEqualToString:activeSeqName]) {
+                selectedProjects = @[];
+            }
+        }
+        if (selectedProjects.count > 0) {
+            [self runBatchInteractive:selectedProjects];
+            return;
+        }
+        NSString *seqName = activeSeqName.length ? activeSeqName : @"Timeline";
         // Replace only characters that are not allowed in a file name; keep letters,
         // digits, spaces and underscores as-is (default save name = original sequence name).
         NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/:*?\"<>|"];
