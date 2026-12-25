@@ -483,7 +483,14 @@ static NSMenu *BICAppendIconMenu(NSMenu *menu, NSView *view, NSEvent *event) {
         NSMenu *sub = BICBuildColorSubmenu(idents);
         if (!sub) return menu;
         if (!menu) menu = [[NSMenu alloc] initWithTitle:@""];
-        for (NSMenuItem *it in menu.itemArray) if ([it.title isEqualToString:@"Icon Color"]) return menu;
+        // FCP reuses the same context NSMenu object; always replace its submenu
+        // with freshly built items, otherwise the first invocation's identities stick.
+        NSMenuItem *existing = nil;
+        for (NSMenuItem *it in menu.itemArray) if ([it.title isEqualToString:@"Icon Color"]) { existing = it; break; }
+        if (existing) {
+            existing.submenu = sub;
+            return menu;
+        }
         [menu addItem:[NSMenuItem separatorItem]];
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:@"Icon Color" action:nil keyEquivalent:@""];
         mi.submenu = sub;
