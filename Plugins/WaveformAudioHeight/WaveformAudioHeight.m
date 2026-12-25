@@ -509,7 +509,7 @@ static void SKScheduleRelayout(void) {
 #pragma mark - Menu
 
 static NSArray<NSNumber *> *SKHeightSteps(void) {
-    return @[@60, @66, @72, @78, @84, @90, @95];
+    return @[@45, @50, @55, @60, @66, @72, @78, @84, @90, @95];
 }
 
 @interface SKWaveformMenuController : NSObject <NSMenuDelegate>
