@@ -1562,13 +1562,35 @@ static BOOL EAShowSettingsAlert(NSString *message, NSInteger *outHandles, BOOL *
             return;
         }
         NSString *activeSeqName = EAStrTrunc(EAMsg(seq, "displayName"), 200) ?: @"";
-        // A single browser selection that is also the active timeline is the
-        // normal "active timeline" export, not a batch: show the full dialog
-        // with In-Out range and video options.
-        if (selectedProjects.count == 1 && activeSeqName.length) {
-            id only = selectedProjects.firstObject;
-            NSString *selName = [only isKindOfClass:[NSDictionary class]] ? only[@"name"] : EAStrTrunc(EAMsg(only, "displayName"), 200);
-            if ([selName isKindOfClass:[NSString class]] && [selName isEqualToString:activeSeqName]) {
+        // A single browser selection is the normal "active timeline" export,
+        // not a batch: if it is not the currently open timeline, open that
+        // project first, then show the full dialog with In-Out/video options.
+        if (selectedProjects.count == 1) {
+            NSDictionary *onlyProj = selectedProjects.firstObject;
+            NSString *selName = [onlyProj isKindOfClass:[NSDictionary class]] ? onlyProj[@"name"] : EAStrTrunc(EAMsg(onlyProj, "displayName"), 200);
+            id selSeq = [onlyProj isKindOfClass:[NSDictionary class]] ? onlyProj[@"sequence"] : onlyProj;
+            if ([selName isKindOfClass:[NSString class]] && selName.length && ![selName isEqualToString:activeSeqName]) {
+                id app = [NSApplication sharedApplication];
+                id ec = EAMsg(EAMsg(app, "delegate"), "activeEditorContainer");
+                SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
+                if (selSeq && ec && [ec respondsToSelector:loadSel]) {
+                    @try {
+                        EALog(@"opening selected project '%@' for active-timeline export", selName);
+                        ((void (*)(id, SEL, id))objc_msgSend)(ec, loadSel, selSeq);
+                        for (int i = 0; i < 40; i++) {
+                            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                            tl = getTL ? getTL() : nil;
+                            seq = tl ? EAMsg(tl, "sequence") : nil;
+                            if (!seq) continue;
+                            activeSeqName = EAStrTrunc(EAMsg(seq, "displayName"), 200) ?: @"";
+                            if (seq == selSeq || [activeSeqName isEqualToString:selName]) break;
+                        }
+                    } @catch (id e) {
+                        EALog(@"open selected project exception: %@", EAStrTrunc(e, 200) ?: @"");
+                    }
+                }
+            }
+            if ([selName isKindOfClass:[NSString class]] && [selName isEqualToString:activeSeqName] && seq) {
                 selectedProjects = @[];
             }
         }
