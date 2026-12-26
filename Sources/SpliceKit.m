@@ -34,6 +34,7 @@ extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params);
 extern void SpliceKit_installMixerSkimHooks(void);
+extern void SpliceKit_installExportWindowCleanup(void);
 extern void SpliceKit_installBRAWProviderShim(void);
 extern void SpliceKit_bootstrapBRAWAtLaunchPhase(NSString *phase);
 extern BOOL SpliceKit_installBRAWRAWSettingsHooks(void);
@@ -3419,6 +3420,12 @@ static void SpliceKit_appDidLaunch(void) {
     // Install FCPXML direct paste support (converts FCPXML on pasteboard
     // to native clipboard format so pasteAnchored: can handle it)
     SpliceKit_installFCPXMLPasteSwizzle();
+
+    // Native File > Export XML… un-hides a dormant empty PEWindow; wrap the
+    // export entry points and close any blank PEWindow that appears.
+    SpliceKit_safeInstall("ExportWindowCleanup", ^{
+        SpliceKit_installExportWindowCleanup();
+    });
 
     // Swizzle J/L to use configurable speed ladders
     SpliceKit_installPlaybackSpeedSwizzle();
